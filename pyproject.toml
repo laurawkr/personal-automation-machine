@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pam-agent"
+version = "0.1.0"
+description = "Jira-driven agents with per-task model routing and review-only delivery"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi>=0.121,<1",
+  "httpx>=0.28,<0.29",
+  "pydantic>=2.12,<3",
+  "PyYAML>=6.0.3,<7",
+  "uvicorn>=0.38,<1",
+]
+
+[project.scripts]
+pam = "pam_agent.cli:main"
+
+[project.optional-dependencies]
+dev = ["ruff==0.14.10"]
+
+[tool.setuptools.package-data]
+pam_agent = ["static/*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B", "UP"]

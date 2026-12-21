@@ -1,0 +1,298 @@
+"""Single-host job journal with bounded proposal storage."""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import os
+import shutil
+import sqlite3
+import stat
+import time
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from pathlib import Path
+
+_STALE = 6 * 3600
+_MAX_CLAIMS = 250_000
+_MAX_HISTORY = 2_000
+_APPLICATION_ID = int.from_bytes(b"PAM1", "big")
+_PROPOSAL_BYTES = 512 * 1024
+_TOTAL_PROPOSAL_BYTES = 32 * 1024 * 1024
+_TERMINAL = {"succeeded", "failed", "blocked", "review", "uncertain"}
+
+
+class StateError(RuntimeError):
+    pass
+
+
+def _private(path: Path, *, directory: bool) -> None:
+    info = path.lstat()
+    valid = (
+        stat.S_ISDIR(info.st_mode)
+        if directory
+        else (stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+    )
+    if not valid or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise StateError("State requires an owner-only directory and private, single-link files.")
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+class State:
+    def __init__(self, root: Path, *, retention_days: int = 14, min_free_mb: int = 512):
+        if retention_days < 1 or min_free_mb < 0:
+            raise ValueError("Invalid retention or free-space threshold.")
+        self.root = Path(root).absolute()
+        self.retention_days = retention_days
+        self.min_free_mb = min_free_mb
+        if self.root.resolve() != self.root:
+            raise StateError("State path must not traverse links or parent references.")
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _private(self.root, directory=True)
+        self._path = self.root / "state.sqlite3"
+        lock = os.open(self.root, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self._initialize()
+        finally:
+            os.close(lock)
+
+    def _initialize(self) -> None:
+        if self._path.exists() or self._path.is_symlink():
+            self._check_file()
+            return
+        if any(p.exists() or p.is_symlink() for p in self._sidecars()):
+            raise StateError("Unexpected state database sidecar.")
+        self._path.touch(mode=0o600, exist_ok=False)
+        with closing(sqlite3.connect(self._path)) as db, db:
+            db.executescript(f"""
+                BEGIN IMMEDIATE;
+                PRAGMA application_id={_APPLICATION_ID};
+                CREATE TABLE claims (digest BLOB PRIMARY KEY) WITHOUT ROWID;
+                CREATE TABLE usage (
+                    day INTEGER, agent TEXT, calls INTEGER, PRIMARY KEY (day, agent)
+                ) WITHOUT ROWID;
+                CREATE TABLE runs (
+                    key TEXT PRIMARY KEY, project TEXT, agent TEXT, job TEXT, model TEXT,
+                    status TEXT, detail TEXT, started INTEGER, finished INTEGER, pid INTEGER
+                );
+                CREATE INDEX run_status ON runs(status, started);
+                CREATE TABLE proposals (
+                    key TEXT PRIMARY KEY REFERENCES runs(key) ON DELETE CASCADE,
+                    payload TEXT NOT NULL, size INTEGER NOT NULL
+                );
+                COMMIT;
+            """)
+
+    def _sidecars(self) -> Iterator[Path]:
+        for suffix in ("-journal", "-shm", "-wal"):
+            yield self._path.with_name(self._path.name + suffix)
+
+    def _check_file(self) -> None:
+        _private(self._path, directory=False)
+        # A writable SQLite open can recover journals before we can check ownership.
+        uri = self._path.as_uri() + "?mode=ro&immutable=1"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            self._verify(db)
+
+    @staticmethod
+    def _verify(db: sqlite3.Connection) -> None:
+        try:
+            app_id = db.execute("PRAGMA application_id").fetchone()[0]
+        except sqlite3.DatabaseError:
+            raise StateError("Could not identify the PAM state database.") from None
+        if app_id != _APPLICATION_ID:
+            raise StateError("Refusing to use a database without the PAM application ID.")
+
+    @contextmanager
+    def _db(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+        _private(self.root, directory=True)
+        self._check_file()
+        for sidecar in self._sidecars():
+            try:
+                _private(sidecar, directory=False)
+            except FileNotFoundError:
+                pass
+        with (
+            closing(sqlite3.connect(self._path.as_uri() + "?mode=rw", uri=True, timeout=10)) as db,
+            db,
+        ):
+            self._verify(db)
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("PRAGMA secure_delete=ON")
+            if write:
+                db.execute("BEGIN IMMEDIATE")
+            yield db
+
+    def _free_mb(self) -> int:
+        return shutil.disk_usage(self.root).free // (1024 * 1024)
+
+    def _check_space(self) -> None:
+        if self._free_mb() < self.min_free_mb:
+            raise StateError("Insufficient free space for new work.")
+
+    def completed(self, key: str) -> bool:
+        """True for any existing claim, including running and ambiguous outcomes."""
+        with self._db() as db:
+            digest = hashlib.sha256(key.encode()).digest()
+            return (
+                db.execute("SELECT 1 FROM claims WHERE digest=?", (digest,)).fetchone() is not None
+            )
+
+    def claim(
+        self,
+        key: str,
+        project: str,
+        agent: str,
+        job: str,
+        model: str,
+        *,
+        limit: int = 1,
+        daily_limit: int = 20,
+    ) -> bool:
+        fields = (key, project, agent, job, model)
+        if (
+            limit < 1
+            or daily_limit < 1
+            or any(not v or len(v) > 512 or not v.isprintable() for v in fields)
+        ):
+            raise ValueError("Invalid job metadata or concurrency limit.")
+        digest = hashlib.sha256(key.encode()).digest()
+        with self._db(write=True) as db:
+            if db.execute("SELECT 1 FROM claims WHERE digest=?", (digest,)).fetchone():
+                return False
+            if (
+                db.execute("SELECT count(*) FROM runs WHERE status='running'").fetchone()[0]
+                >= limit
+            ):
+                return False
+            self._check_space()
+            # Deleting old claims could silently replay a ticket after history expires.
+            if db.execute("SELECT count(*) FROM claims").fetchone()[0] >= _MAX_CLAIMS:
+                raise StateError("Claim history at capacity. Pause intake for review.")
+            now = int(time.time())
+            if job not in {"approval", "publish"}:
+                counted = db.execute(
+                    "INSERT INTO usage VALUES (?, ?, 1) ON CONFLICT(day, agent) "
+                    "DO UPDATE SET calls=calls+1 WHERE calls < ?",
+                    (now // 86400, agent, daily_limit),
+                )
+                if not counted.rowcount:
+                    return False
+            db.execute("INSERT INTO claims VALUES (?)", (digest,))
+            db.execute(
+                "INSERT INTO runs VALUES (?, ?, ?, ?, ?, 'running', '', ?, NULL, ?)",
+                (*fields, now, os.getpid()),
+            )
+        return True
+
+    def save_proposal(self, key: str, payload: str) -> None:
+        size = len(payload.encode())
+        if not 0 < size <= _PROPOSAL_BYTES:
+            raise StateError("Proposal must be nonempty and at most 512 KiB.")
+        with self._db(write=True) as db:
+            if not db.execute(
+                "SELECT 1 FROM runs WHERE key=? AND status='running'", (key,)
+            ).fetchone():
+                raise StateError("No active claim for this proposal.")
+            previous = db.execute("SELECT payload FROM proposals WHERE key=?", (key,)).fetchone()
+            if previous:
+                if previous[0] != payload:
+                    raise StateError("A saved proposal cannot be replaced.")
+                return
+            used = db.execute("SELECT coalesce(sum(size), 0) FROM proposals").fetchone()[0]
+            if used + size > _TOTAL_PROPOSAL_BYTES:
+                raise StateError("Proposal storage at capacity.")
+            self._check_space()
+            db.execute("INSERT INTO proposals VALUES (?, ?, ?)", (key, payload, size))
+
+    def proposal(self, key: str) -> str | None:
+        with self._db() as db:
+            row = db.execute("SELECT payload FROM proposals WHERE key=?", (key,)).fetchone()
+            return row[0] if row else None
+
+    def finish(self, key: str, status: str, *, detail: str = "") -> None:
+        if status not in _TERMINAL or len(detail) > 512 or not detail.isprintable():
+            raise ValueError("Invalid completion status or detail.")
+        with self._db(write=True) as db:
+            updated = db.execute(
+                "UPDATE runs SET status=?, detail=?, finished=? WHERE key=? AND status='running'",
+                (status, detail, int(time.time()), key),
+            )
+            if not updated.rowcount:
+                raise StateError("No active claim for this key.")
+
+    def recent(self, limit: int = 20) -> list[dict]:
+        if not 1 <= limit <= 200:
+            raise ValueError("History limit must be between 1 and 200.")
+        with self._db() as db:
+            return [
+                dict(row)
+                for row in db.execute(
+                    "SELECT key, project, agent, job, model, status, detail, started, finished "
+                    "FROM runs ORDER BY rowid DESC LIMIT ?",
+                    (limit,),
+                )
+            ]
+
+    def health(self) -> dict:
+        with self._db() as db:
+            running, stale = db.execute(
+                "SELECT count(*), count(*) FILTER (WHERE started <= ?) FROM runs WHERE status='running'",
+                (int(time.time()) - _STALE,),
+            ).fetchone()
+            uncertain = db.execute("SELECT count(*) FROM runs WHERE status='uncertain'").fetchone()[
+                0
+            ]
+            claims = db.execute("SELECT count(*) FROM claims").fetchone()[0]
+            used = db.execute("SELECT coalesce(sum(size), 0) FROM proposals").fetchone()[0]
+            healthy = db.execute("PRAGMA quick_check(1)").fetchone()[0] == "ok"
+        free = self._free_mb()
+        return {
+            "ok": healthy
+            and not (stale or uncertain)
+            and free >= self.min_free_mb
+            and claims < _MAX_CLAIMS
+            and used <= _TOTAL_PROPOSAL_BYTES - _PROPOSAL_BYTES,
+            "free_mb": free,
+            "running": running,
+            "stale": stale,
+            "uncertain": uncertain,
+            "claims": claims,
+            "claim_capacity": _MAX_CLAIMS,
+            "proposal_bytes": used,
+            "proposal_capacity": _TOTAL_PROPOSAL_BYTES,
+            "sqlite_ok": healthy,
+        }
+
+    def maintain(self) -> dict:
+        now = int(time.time())
+        with self._db(write=True) as db:
+            db.execute("DELETE FROM usage WHERE day < ?", (now // 86400 - self.retention_days,))
+            old = db.execute(
+                "SELECT key, pid FROM runs WHERE status='running' AND started <= ?", (now - _STALE,)
+            ).fetchall()
+            for row in old:
+                if not _alive(row["pid"]):
+                    db.execute(
+                        "UPDATE runs SET status='uncertain', finished=? WHERE key=?",
+                        (now, row["key"]),
+                    )
+            pruned = db.execute(
+                "DELETE FROM runs WHERE finished < ? OR rowid IN "
+                "(SELECT rowid FROM runs WHERE finished IS NOT NULL "
+                "ORDER BY finished DESC, rowid DESC LIMIT -1 OFFSET ?)",
+                (now - 86400 * self.retention_days, _MAX_HISTORY),
+            ).rowcount
+        return {**self.health(), "history_removed": pruned}

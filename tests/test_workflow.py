@@ -1,0 +1,205 @@
+import json
+import os
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
+
+import httpx
+import yaml
+
+from pam_agent.config import Settings
+from pam_agent.controller import Controller
+from pam_agent.delivery import delivery
+from pam_agent.jira import Comment, Issue, JiraClient, JiraError
+from pam_agent.workflow import Held, route
+
+EXAMPLE = Path(__file__).resolve().parents[1] / "pam.example.yaml"
+SOURCE = "https://example.org/results"
+REVISION = "a" * 40
+FILES = {"src/index.ts": "export const page = 1;\n"}
+
+
+class WorkflowTests(unittest.TestCase):
+    def setUp(self):
+        path = Path(self.enterContext(TemporaryDirectory())).resolve() / "config.yaml"
+        data = yaml.safe_load(EXAMPLE.read_bytes())
+        data["runtime"]["dispatch"] = True
+        for name, model in data["models"].items():
+            model["model"] = f"fixture-{name}"
+        path.write_text(yaml.safe_dump(data))
+        path.chmod(0o600)
+        self.settings = Settings(path)
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                clear=True,
+                PAM_OPENAI_KEY="test-provider-a",
+                PAM_ANTHROPIC_KEY="test-provider-b",
+                PAM_GITHUB_READ_SITE="test-reader",
+                PAM_GITHUB_WRITE_SITE="test-publisher",
+            )
+        )
+        transport = httpx.MockTransport(lambda _: self.fail("Unexpected network request"))
+        self.http = self.enterContext(httpx.Client(transport=transport))
+        self.controller = Controller(self.settings, self.http)
+        self.jira = Mock(spec=JiraClient)
+        self.generate = self.enterContext(patch("pam_agent.controller.generate"))
+        self.enterContext(
+            patch("pam_agent.controller.GitHubClient.revision", return_value=REVISION)
+        )
+        self.snapshot = self.enterContext(
+            patch("pam_agent.controller.read_snapshot", return_value=(REVISION, FILES))
+        )
+
+    def request(self, agent, job, *labels, key="DEMO-1"):
+        issue = Issue(
+            key,
+            "Summarize findings",
+            f"Findings: {SOURCE}",
+            f"example-{agent}",
+            "Ready",
+            (f"pam-job-{job}", *labels),
+        )
+        self.jira.issue.return_value = issue
+        self.jira.comments.return_value = []
+        work = route(self.controller.config, "example", agent, issue)
+        self.assertEqual(self.controller.process(self.jira, work), "requested")
+        self.assertIn(work.command, self.jira.comment.call_args.args[1])
+        self.jira.comment.reset_mock()
+        return work
+
+    def approve(self, text):
+        history = self.jira.comments.return_value
+        history.append(Comment(str(len(history) + 1), "example-human", text, "example-human"))
+
+    def test_same_editor_uses_independent_article_and_research_models(self):
+        for job, model, provider, key in [
+            ("article", "fixture-writing", "anthropic", "DEMO-1"),
+            ("market-research", "fixture-general", "openai", "DEMO-2"),
+        ]:
+            with self.subTest(job=job):
+                work = self.request("editor", job, key=key)
+                self.approve(work.command)
+                self.generate.return_value = f"Findings from {SOURCE}"
+                self.assertEqual(self.controller.process(self.jira, work), "dispatched")
+                args = self.generate.call_args.kwargs
+                self.assertEqual((args["model"], args["provider"]), (model, provider))
+                self.assertIn(work.job.instructions, args["instructions"])
+                self.assertIn("draft for review", self.jira.comment.call_args.args[1])
+        self.snapshot.assert_not_called()
+
+    def test_fabricated_source_is_held_without_posting_draft(self):
+        work = self.request("editor", "article")
+        self.approve(work.command)
+        self.generate.return_value = f"Claims from {SOURCE} and https://example.org/unverified"
+        with self.assertRaises(Held):
+            self.controller.process(self.jira, work)
+        self.jira.comment.assert_not_called()
+        self.assertEqual(self.controller.state.recent(1)[0]["status"], "blocked")
+
+    def test_scope_reassignment_and_revocation_block_generation(self):
+        work = self.request("editor", "article")
+        self.approve(work.command)
+        for changed in [
+            replace(work.issue, key="OTHER-1"),
+            replace(work.issue, assignee="example-analyst"),
+        ]:
+            self.jira.issue.return_value = changed
+            with self.assertRaises(Held):
+                self.controller.process(self.jira, work)
+        self.jira.issue.return_value = work.issue
+        self.approve("PAM STOP")
+        with self.assertRaises(Held):
+            self.controller.process(self.jira, work)
+        self.generate.assert_not_called()
+        self.jira.comment.assert_not_called()
+
+    def test_restart_after_unconfirmed_comment_never_repeats_model_or_write(self):
+        work = self.request("editor", "market-research")
+        self.approve(work.command)
+        self.generate.return_value = "No trend established."
+        self.jira.comment.side_effect = JiraError("No confirmation")
+        with self.assertRaises(JiraError):
+            self.controller.process(self.jira, work)
+        restarted = Controller(self.settings, self.http)
+        self.assertEqual(restarted.state.health()["uncertain"], 1)
+        self.assertEqual(restarted.process(self.jira, work), "skipped")
+        self.generate.assert_called_once()
+        self.jira.comment.assert_called_once()
+
+    def test_plan_requires_second_approval_and_routes_dependencies_once(self):
+        work = self.request("planner", "plan")
+        self.approve(work.command)
+        self.generate.return_value = json.dumps(
+            {
+                "tasks": [
+                    {
+                        "agent": "engineer",
+                        "job": "implement",
+                        "repository": "site",
+                        "title": "Adjust page",
+                        "description": "Update the index.",
+                    },
+                    {
+                        "agent": "reviewer",
+                        "job": "inspect",
+                        "repository": "site",
+                        "depends_on": [1],
+                        "title": "Review",
+                        "description": "Check the change.",
+                    },
+                ]
+            }
+        )
+        self.assertEqual(self.controller.process(self.jira, work), "dispatched")
+        self.assertEqual(self.controller.process(self.jira, work), "skipped")
+        self.jira.create_task.assert_not_called()
+        command = self.jira.comment.call_args.args[1].splitlines()[-1]
+        self.assertTrue(command.startswith("PAM PLAN "))
+        self.approve(command)
+        self.jira.create_task.side_effect = ["DEMO-2", "DEMO-3"]
+        self.assertEqual(self.controller.process(self.jira, work), "dispatched")
+        self.assertEqual(self.controller.process(self.jira, work), "skipped")
+        first, second = self.jira.create_task.call_args_list
+        self.assertEqual(first.args[-1], "example-engineer")
+        self.assertEqual(second.args[-1], "example-reviewer")
+        self.assertEqual(
+            second.kwargs["labels"], ("pam-job-inspect", "pam-after-DEMO-2", "pam-repo-site")
+        )
+        self.generate.assert_called_once()
+
+    def test_new_source_revision_blocks_model_disclosure(self):
+        work = self.request("engineer", "implement", "pam-repo-site")
+        self.approve(work.command)
+        self.snapshot.return_value = ("b" * 40, FILES)
+        with self.assertRaises(Held):
+            self.controller.process(self.jira, work)
+        self.generate.assert_not_called()
+        self.jira.comment.assert_not_called()
+
+    def test_exact_diff_approval_and_one_publication_even_if_jira_fails(self):
+        work = self.request("engineer", "implement", "pam-repo-site")
+        self.approve(work.command)
+        changes = {"src/index.ts": "export const page = 2;\n"}
+        self.generate.return_value = json.dumps({"changes": changes})
+        self.assertEqual(self.controller.process(self.jira, work), "dispatched")
+        self.assertNotIn("export const", self.jira.comment.call_args.args[1])
+        self.enterContext(patch.object(self.controller, "client", return_value=self.jira))
+        self.enterContext(patch("pam_agent.delivery.read_snapshot", return_value=(REVISION, FILES)))
+        publisher = self.enterContext(patch("pam_agent.delivery.Publisher")).return_value
+        url = "https://github.com/example/publication/pull/12"
+        publisher.publish.return_value = url
+        preview = delivery(self.controller, work.key)
+        self.assertIn("+export const page = 2;", preview)
+        fingerprint = preview.split("--accept ")[-1]
+        with self.assertRaises(Held):
+            delivery(self.controller, work.key, "0" * 64)
+        publisher.publish.assert_not_called()
+        self.jira.comment.side_effect = JiraError("No confirmation")
+        self.assertIn(url, delivery(self.controller, work.key, fingerprint))
+        with self.assertRaises(Held):
+            delivery(self.controller, work.key, fingerprint)
+        publisher.publish.assert_called_once()
+        self.assertEqual(publisher.publish.call_args.args[6], changes)
