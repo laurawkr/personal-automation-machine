@@ -109,6 +109,26 @@ class JiraTests(unittest.TestCase):
         self.assertNotEqual(quoted.text, "APPROVE")
         self.assertEqual(self.requests[1].url.params["startAt"], "1")
 
+    def test_formatting_and_whitespace_only_normalize_standalone_stops(self):
+        page = _page(0, 5, 1, 2, 3, 4, 5)
+        plain, bold, code, approve, prose = page["comments"]
+        plain["body"] = "  PAM STOP \n"
+        for row, mark, message in [
+            (bold, "strong", "PAM STOP"),
+            (code, "code", " PAM STOP  "),
+            (approve, "strong", "PAM RUN example"),
+        ]:
+            paragraph = row["body"]["content"][0]
+            paragraph["content"][0].update(text=message, marks=[{"type": mark}])
+        code["body"]["content"].append({"type": "paragraph"})
+        prose["body"] = "Type PAM STOP to withdraw approval."
+        self.responses.append(page)
+        comments = self.jira.comments("DEMO-1")
+        self.assertEqual([c.text for c in comments[:3]], ["PAM STOP"] * 3)
+        self.assertEqual(comments[1].editor, "other")
+        self.assertNotEqual(comments[3].text, "PAM RUN example")
+        self.assertNotEqual(comments[4].text, "PAM STOP")
+
     def test_incomplete_or_shifting_comment_history_is_rejected(self):
         edited = _page(1, 2, 2)
         edited["comments"][0]["updated"] = "2026-01-01T11:00:00.000+0000"
@@ -123,13 +143,13 @@ class JiraTests(unittest.TestCase):
             [
                 httpx.Response(201, json={"key": "DEMO-2"}),
                 httpx.Response(204),
-                httpx.Response(201, json={"author": _USER}),
-                httpx.Response(201, json={"author": {"accountId": "other"}}),
+                httpx.Response(201, json={"id": "53", "author": _USER}),
+                httpx.Response(201, json={"id": "54", "author": {"accountId": "other"}}),
             ]
         )
         key = self.jira.create_task("DEMO", "DEMO-1", "101", "Draft", "Outline", "test:writer")
         self.jira.assign(key, "reviewer")
-        self.jira.comment(key, "Draft\nReady for review")
+        self.assertEqual(self.jira.comment(key, "Draft\nReady for review"), "53")
         fields = json.loads(self.requests[0].content)["fields"]
         self.assertEqual(fields["parent"], {"key": "DEMO-1"})
         self.assertEqual(fields["description"]["type"], "doc")
@@ -137,6 +157,19 @@ class JiraTests(unittest.TestCase):
         self.assertEqual(len(json.loads(self.requests[2].content)["body"]["content"]), 2)
         with self.assertRaises(JiraError):
             self.jira.comment(key, "Wrong identity")
+
+    def test_comment_ids_must_be_verified_on_creation_and_readback(self):
+        for fields in ({}, {"id": "invalid"}, {"id": 123}):
+            page = _page(0, 1, 1)
+            row = page["comments"][0]
+            del row["id"]
+            row.update(fields)
+            self.responses.extend([httpx.Response(201, json=row), page])
+            with self.subTest(fields=fields):
+                with self.assertRaises(JiraError):
+                    self.jira.comment("DEMO-1", "Review")
+                with self.assertRaises(JiraError):
+                    self.jira.comments("DEMO-1")
 
     def test_invalid_routing_never_reaches_the_transport(self):
         with self.assertRaises(ValueError):

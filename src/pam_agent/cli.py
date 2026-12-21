@@ -20,7 +20,7 @@ def main() -> int:
         required=not os.environ.get("PAM_CONFIG"),
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("check", "doctor", "tick", "health", "maintain"):
+    for command in ("init", "check", "doctor", "tick", "health", "maintain"):
         commands.add_parser(command)
     serve = commands.add_parser("serve")
     serve.add_argument("--port", type=int, default=8090)
@@ -33,6 +33,13 @@ def main() -> int:
     try:
         settings = Settings(args.config)
         config, _ = settings.read()
+        if args.command == "init":
+            if config.runtime.dispatch:
+                print("Disable dispatch before initializing the journal.", file=sys.stderr)
+                return 2
+            journal(settings, config, initialize=True)
+            print("PAM journal ready.")
+            return 0
         if args.command == "check":
             print(
                 f"Valid configuration: {len(config.projects)} projects, {len(config.agents)} agents"

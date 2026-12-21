@@ -16,9 +16,16 @@ def delivery(controller: Controller, key: str, accept: str | None = None) -> str
     if not re.fullmatch(r"[0-9a-f]{64}", key):
         raise Held("Invalid proposal identifier")
     payload = controller.state.proposal(key)
+    if not payload and accept is None:
+        return controller.approval(key).preview
     if not payload:
         raise Held("Missing or expired proposal")
     proposal = json.loads(payload)
+    if "review" in proposal and accept is None:
+        return "\n".join(
+            line.encode("unicode_escape").decode("ascii")
+            for line in proposal["review"].splitlines()
+        )
     if "changes" not in proposal:
         raise Held("Only code changes can be published")
     project, agent = proposal["project"], proposal["agent"]
@@ -27,7 +34,9 @@ def delivery(controller: Controller, key: str, accept: str | None = None) -> str
     if work.key != key or work.job.kind != "code" or not work.repo:
         raise Held("The reviewed issue or its configuration changed")
     repo = work.repo
-    controller.verify(jira, work)
+    request = controller.verify(jira, work)
+    if request.revision != proposal["base"]:
+        raise Held("The proposal does not match the requested revision")
     base, files = read_snapshot(
         controller.http,
         token=secret(repo.token_env),
@@ -79,7 +88,7 @@ def delivery(controller: Controller, key: str, accept: str | None = None) -> str
         raise
     controller.state.finish(op, "succeeded", detail=url)
     try:
-        jira.comment(work.issue.key, "Pull request ready for review: " + url)
+        jira.comment(work.issue.key, f"Pull request ready for review in {work.repo_alias}.")
     except JiraError:
         return f"{url} (PR created, Jira notification unconfirmed)"
     return url

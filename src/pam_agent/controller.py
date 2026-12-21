@@ -3,11 +3,13 @@
 import json
 import os
 import re
+import secrets
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
+from pydantic import ValidationError
 
 from .config import Config, Settings
 from .github import GitHubClient, check_text
@@ -15,7 +17,17 @@ from .jira import JiraClient
 from .models import count_input, generate
 from .source import read_snapshot
 from .state import BudgetExceeded, State
-from .workflow import Held, Plan, Work, approved, article_sources, digest, prompts, route
+from .workflow import (
+    ApprovalRequest,
+    Held,
+    Plan,
+    Work,
+    approved,
+    article_sources,
+    digest,
+    prompts,
+    route,
+)
 
 
 def secret(name: str) -> str:
@@ -31,7 +43,7 @@ def guard_credentials(*texts: str) -> None:
             raise Held("Private setting detected in model data")
 
 
-def journal(settings: Settings, config: Config) -> State:
+def journal(settings: Settings, config: Config, *, initialize: bool = False) -> State:
     runtime = config.runtime
     root = Path(runtime.state_dir).expanduser()
     if not root.is_absolute():
@@ -41,6 +53,7 @@ def journal(settings: Settings, config: Config) -> State:
         retention_days=runtime.retention_days,
         min_free_mb=runtime.min_free_mb,
         budget=config.budget,
+        initialize=initialize,
     )
 
 
@@ -80,7 +93,16 @@ class Controller:
                 ):
                     raise Held("Waiting on dependency")
 
-    def verify(self, jira: JiraClient, work: Work, extra: str | None = None) -> None:
+    def approval(self, key: str) -> ApprovalRequest:
+        payload = self.state.proposal("ask-" + key)
+        if payload:
+            try:
+                return ApprovalRequest.model_validate_json(payload)
+            except ValidationError:
+                pass
+        raise Held("Missing or expired request. Request a fresh review.")
+
+    def verify(self, jira: JiraClient, work: Work, extra: str | None = None) -> ApprovalRequest:
         config, revision = self.settings.read()
         if revision != self.revision or not config.runtime.dispatch:
             raise Held("Settings changed or dispatch disabled")
@@ -88,10 +110,12 @@ class Controller:
         if route(config, work.project_id, work.agent_id, issue).key != work.key:
             raise Held("Issue changed")
         self._ready(jira, work)
-        comments = jira.comments(issue.key)
-        for command in (work.command, extra):
+        request = self.approval(work.key)
+        comments = request.replies(work, jira.comments(issue.key))
+        for command in (request.command, extra):
             if command and not approved(comments, work.project.reviewer_id, command):
                 raise Held("Missing or revoked approval")
+        return request
 
     def _claim(
         self, work: Work, key: str, action: str, reserve_microusd: int | None = None
@@ -128,21 +152,30 @@ class Controller:
             try:
                 if self.settings.read()[1] != self.revision or jira.issue(issue.key) != issue:
                     raise Held("Issue or policy changed")
-                if source_revision:
-                    self.state.save_proposal(key, source_revision)
-                jira.comment(issue.key, work.request(source_revision))
+                challenge = digest(work.key, source_revision, secrets.token_hex(16))
+                command = "PAM RUN " + challenge[:32]
+                message = work.request(command)
+                guard_credentials(message)
+                comment_id = jira.comment(issue.key, message)
+                request = ApprovalRequest(
+                    comment_id=comment_id,
+                    command=command,
+                    revision=source_revision,
+                    preview=work.preview(source_revision),
+                )
+                self.state.save_proposal(key, request.model_dump_json())
             except Exception:
                 self.state.finish(key, "uncertain", detail=issue.key)
                 raise
             self.state.finish(key, "review", detail=issue.key)
             return "requested"
-        self.verify(jira, work)
+        request = self.verify(jira, work)
         try:
-            return self._dispatch(jira, work)
+            return self._dispatch(jira, work, request)
         except BudgetExceeded:
             return "deferred"
 
-    def _dispatch(self, jira: JiraClient, work: Work) -> str:
+    def _dispatch(self, jira: JiraClient, work: Work, request: ApprovalRequest) -> str:
         issue = work.issue
         if not self.state.can_prepare(
             work.agent_id,
@@ -156,7 +189,7 @@ class Controller:
         if rate and self.state.available_microusd() < rate.cost_microusd(0, model.max_tokens):
             return "deferred"
         token = secret(model.token_env)
-        prepared = self._prepare(jira, work, token)
+        prepared = self._prepare(jira, work, token, request)
         reservation = None
         if rate:
             inputs = count_input(
@@ -202,7 +235,9 @@ class Controller:
         self.state.finish(work.key, "review", detail=issue.key)
         return "dispatched"
 
-    def _prepare(self, jira: JiraClient, work: Work, token: str) -> Prepared:
+    def _prepare(
+        self, jira: JiraClient, work: Work, token: str, request: ApprovalRequest
+    ) -> Prepared:
         issue = work.issue
         files = {}
         base = None
@@ -219,7 +254,7 @@ class Controller:
                 files=tuple(repo.files),
                 allowed_paths=tuple(repo.paths),
             )
-            if self.state.proposal("ask-" + work.key) != base:
+            if request.revision != base:
                 raise Held("Source revision changed. Request a fresh review.")
             self.verify(jira, work)
         instructions, content = prompts(self.config, work, files)
@@ -251,6 +286,10 @@ class Controller:
             self.state.save_proposal(work.key, json.dumps(payload, ensure_ascii=False))
             return f"Proposed changes to {len(changes)} file(s) await private review. No tests were run or branches published.\nReview with pam show {work.key}"
         check_text(response, token)
+        if kind == "review":
+            payload = json.dumps({"review": response}, ensure_ascii=False)
+            self.state.save_proposal(work.key, payload)
+            return f"Source review ready. Read it locally with pam show {work.key}"
         if len(response) > 29000:
             raise Held("Response exceeds comment limit")
         if kind == "plan":
@@ -265,9 +304,8 @@ class Controller:
             article_sources(issue.description, response)
         return f"{work.job_id} draft for review\n\n{response}"
 
-    @staticmethod
-    def _plan_command(work: Work, payload: str) -> str:
-        return "PAM PLAN " + digest(work.key, payload)[:20]
+    def _plan_command(self, work: Work, payload: str) -> str:
+        return "PAM PLAN " + digest(self.approval(work.key).command, payload)[:32]
 
     def _expand(self, jira: JiraClient, work: Work) -> str:
         key = f"plan-{work.key}"

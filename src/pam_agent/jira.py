@@ -73,11 +73,20 @@ def _text(node: dict | str | None) -> str:
     return separator.join(_text(child) for child in node.get("content", []))
 
 
+def _comment_id(data: dict) -> str:
+    value = data.get("id")
+    if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]{0,18}", value):
+        raise JiraError("Could not verify Jira comment ID")
+    return value
+
+
 def _comment(data: dict) -> Comment:
     body = data["body"]
     text = _text(body)
-    # Flattening a quoted example or a formatted fragment must not turn it into an approval.
-    if isinstance(body, dict) and (
+    # Formatting may cancel work but must never turn a quoted command into approval.
+    if text.split() == ["PAM", "STOP"]:
+        text = "PAM STOP"
+    elif isinstance(body, dict) and (
         body.get("type") != "doc"
         or any(
             p["type"] != "paragraph"
@@ -87,10 +96,12 @@ def _comment(data: dict) -> Comment:
     ):
         text = "[formatted] " + text
     editor = (data.get("updateAuthor") or {}).get("accountId", "")
-    if not editor and data.get("updated") != data["created"]:
-        raise JiraError("Jira comment editor could not be verified")
+    if not editor:
+        if not data.get("created") or data.get("updated") != data["created"]:
+            raise JiraError("Jira comment editor could not be verified")
+        editor = data["author"]["accountId"]
     return Comment(
-        data["id"],
+        _comment_id(data),
         data["author"]["accountId"],
         text,
         editor,
@@ -255,12 +266,14 @@ class JiraClient:
                 break
         raise JiraError("Cannot verify a complete Jira comment history")
 
-    def comment(self, key: str, text: str) -> None:
+    def comment(self, key: str, text: str) -> str:
         data = self._request(
             "POST", _issue_path(key) + "/comment", 201, json={"body": _document(text)}
         )
-        if (data.get("author") or {}).get("accountId") != self.account_id:
+        author = data.get("author")
+        if not isinstance(author, dict) or author.get("accountId") != self.account_id:
             raise JiraError("Jira comment author differs from the configured agent")
+        return _comment_id(data)
 
     def assign(self, key: str, account_id: str) -> None:
         self._request(

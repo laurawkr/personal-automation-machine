@@ -19,6 +19,13 @@ _STALE = 6 * 3600
 _MAX_CLAIMS = 250_000
 _MAX_HISTORY = 2_000
 _APPLICATION_ID = int.from_bytes(b"PAM1", "big")
+_SCHEMA_VERSION = 1
+_MISSING = "Missing PAM journal. Restore existing state or run pam init for a new installation."
+_LEDGER = """
+    CREATE TABLE charges (
+        key TEXT PRIMARY KEY, month TEXT NOT NULL, reserved INTEGER NOT NULL, billed INTEGER
+    ) WITHOUT ROWID
+"""
 _PROPOSAL_BYTES = 512 * 1024
 _TOTAL_PROPOSAL_BYTES = 32 * 1024 * 1024
 _TERMINAL = {"succeeded", "failed", "blocked", "review", "uncertain"}
@@ -65,7 +72,10 @@ class State:
         retention_days: int = 14,
         min_free_mb: int = 512,
         budget: Budget | None = None,
+        initialize: bool = False,
     ):
+        if sqlite3.sqlite_version_info < (3, 35, 0):
+            raise StateError("PAM requires SQLite 3.35 or later.")
         if retention_days < 1 or min_free_mb < 0:
             raise ValueError("Invalid retention or free-space threshold.")
         self.root = Path(root).absolute()
@@ -74,28 +84,42 @@ class State:
         self.budget = budget
         if self.root.resolve() != self.root:
             raise StateError("State path must not traverse links or parent references.")
-        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        _private(self.root, directory=True)
         self._path = self.root / "state.sqlite3"
+        if initialize:
+            self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            _private(self.root, directory=True)
+        except FileNotFoundError:
+            raise StateError(_MISSING) from None
         lock = os.open(self.root, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            self._initialize()
-            if budget:
-                # The monthly ledger must outlive pruning of individual runs.
-                with self._db(write=True) as db:
-                    db.execute(
-                        "CREATE TABLE IF NOT EXISTS charges ("
-                        "key TEXT PRIMARY KEY, month TEXT NOT NULL, reserved INTEGER NOT NULL, "
-                        "billed INTEGER) WITHOUT ROWID"
-                    )
+            fcntl.flock(lock, fcntl.LOCK_EX if initialize else fcntl.LOCK_SH)
+            if initialize and not (self._path.exists() or self._path.is_symlink()):
+                self._create()
+            else:
+                with self._db(write=initialize) as db:
+                    self._check_schema(db, initialize)
         finally:
             os.close(lock)
 
-    def _initialize(self) -> None:
-        if self._path.exists() or self._path.is_symlink():
-            self._check_file()
-            return
+    def _check_schema(self, db: sqlite3.Connection, initialize: bool) -> None:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        if not {"claims", "usage", "runs", "proposals"} <= tables:
+            raise StateError("Incomplete PAM journal. Restore the database from backup.")
+        if version == 0 and initialize:
+            # Older installations created the ledger only when metering was enabled.
+            if "charges" not in tables:
+                if self.budget and db.execute("SELECT 1 FROM claims LIMIT 1").fetchone():
+                    raise StateError("Missing legacy ledger. Reconcile spending before upgrading.")
+                db.execute(_LEDGER)
+            db.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
+        elif version == 0:
+            raise StateError("Run pam init to upgrade the existing journal.")
+        elif version != _SCHEMA_VERSION or "charges" not in tables:
+            raise StateError("Incompatible or incomplete PAM journal. Verify the database.")
+
+    def _create(self) -> None:
         if any(p.exists() or p.is_symlink() for p in self._sidecars()):
             raise StateError("Unexpected state database sidecar.")
         self._path.touch(mode=0o600, exist_ok=False)
@@ -103,6 +127,8 @@ class State:
             db.executescript(f"""
                 BEGIN IMMEDIATE;
                 PRAGMA application_id={_APPLICATION_ID};
+                PRAGMA user_version={_SCHEMA_VERSION};
+                {_LEDGER};
                 CREATE TABLE claims (digest BLOB PRIMARY KEY) WITHOUT ROWID;
                 CREATE TABLE usage (
                     day INTEGER, agent TEXT, calls INTEGER, PRIMARY KEY (day, agent)
@@ -123,13 +149,6 @@ class State:
         for suffix in ("-journal", "-shm", "-wal"):
             yield self._path.with_name(self._path.name + suffix)
 
-    def _check_file(self) -> None:
-        _private(self._path, directory=False)
-        # A writable SQLite open can recover journals before we can check ownership.
-        uri = self._path.as_uri() + "?mode=ro&immutable=1"
-        with closing(sqlite3.connect(uri, uri=True)) as db:
-            self._verify(db)
-
     @staticmethod
     def _verify(db: sqlite3.Connection) -> None:
         try:
@@ -141,17 +160,23 @@ class State:
 
     @contextmanager
     def _db(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
-        _private(self.root, directory=True)
-        self._check_file()
+        try:
+            _private(self.root, directory=True)
+            _private(self._path, directory=False)
+        except FileNotFoundError:
+            raise StateError(_MISSING) from None
         for sidecar in self._sidecars():
             try:
                 _private(sidecar, directory=False)
             except FileNotFoundError:
                 pass
-        with (
-            closing(sqlite3.connect(self._path.as_uri() + "?mode=rw", uri=True, timeout=10)) as db,
-            db,
-        ):
+        uri = self._path.as_uri() + "?mode=ro"
+        if write:
+            # Verify ownership before a read-write connection can recover a rollback journal.
+            with closing(sqlite3.connect(uri, uri=True, timeout=10)) as reader:
+                self._verify(reader)
+            uri = self._path.as_uri() + "?mode=rw"
+        with closing(sqlite3.connect(uri, uri=True, timeout=10)) as db, db:
             self._verify(db)
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA trusted_schema=OFF")

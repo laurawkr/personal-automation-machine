@@ -25,7 +25,49 @@ class StateTests(unittest.TestCase):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve() / "runtime"
-        self.state = State(self.root, min_free_mb=0)
+        self.state = State(self.root, min_free_mb=0, initialize=True)
+
+    def test_only_explicit_initialization_creates_a_journal(self):
+        missing = self.root.parent / "missing"
+        with self.assertRaisesRegex(StateError, "pam init"):
+            State(missing)
+        with patch("pam_agent.state.sqlite3.sqlite_version_info", (3, 34, 1)):
+            with self.assertRaisesRegex(StateError, "SQLite"):
+                State(missing, initialize=True)
+        self.assertFalse(missing.exists())
+        (self.root / "state.sqlite3").rename(self.root / "offline")
+        with self.assertRaisesRegex(StateError, "Restore"):
+            State(self.root, budget=BUDGET)
+        with self.assertRaisesRegex(StateError, "Restore"):
+            self.state.health()
+        self.assertFalse((self.root / "state.sqlite3").exists())
+
+    def test_initializing_existing_journal_preserves_claims_and_reservations(self):
+        metered = State(self.root, budget=BUDGET, min_free_mb=0)
+        self.assertTrue(metered.claim("job", *FIELDS, reserve_microusd=42))
+        path = self.root / "state.sqlite3"
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("PRAGMA user_version=0")
+        with self.assertRaisesRegex(StateError, "pam init"):
+            State(self.root)
+        for _ in range(2):
+            upgraded = State(self.root, budget=BUDGET, initialize=True)
+            self.assertTrue(upgraded.completed("job"))
+            self.assertEqual(upgraded.available_microusd(), 999_958)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("DROP TABLE charges")
+        for initialize in (True, False):
+            with self.assertRaisesRegex(StateError, "incomplete"):
+                State(self.root, budget=BUDGET, initialize=initialize)
+
+    def test_legacy_unmetered_journal_requires_explicit_upgrade(self):
+        self.state.claim("job", *FIELDS)
+        with closing(sqlite3.connect(self.root / "state.sqlite3")) as db, db:
+            db.executescript("PRAGMA user_version=0; DROP TABLE charges;")
+        with self.assertRaisesRegex(StateError, "legacy ledger"):
+            State(self.root, initialize=True, budget=BUDGET)
+        self.assertTrue(State(self.root, initialize=True).completed("job"))
+        self.assertTrue(State(self.root).completed("job"))
 
     def test_private_directory_and_database(self):
         alias = self.root.parent / "alias"
@@ -179,8 +221,9 @@ class StateTests(unittest.TestCase):
         with closing(sqlite3.connect(path)) as db, db:
             db.executescript("CREATE TABLE runs (note TEXT); INSERT INTO runs VALUES ('preserve');")
         before = path.read_bytes()
-        with self.assertRaises(StateError):
-            State(self.root)
+        for initialize in (True, False):
+            with self.assertRaises(StateError):
+                State(self.root, initialize=initialize)
         with self.assertRaises(StateError):
             self.state.maintain()
         self.assertEqual(path.read_bytes(), before)

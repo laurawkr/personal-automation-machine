@@ -11,6 +11,7 @@ import yaml
 
 from pam_agent.api import create_app
 from pam_agent.config import Settings
+from pam_agent.controller import journal
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "pam.example.yaml"
 
@@ -22,6 +23,7 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
         self.path.write_bytes(EXAMPLE.read_bytes())
         self.path.chmod(0o600)
         self.settings = Settings(self.path)
+        journal(self.settings, self.settings.read()[0], initialize=True)
         admin, scheduler = secrets.token_urlsafe(), secrets.token_urlsafe()
         self.admin = {"Authorization": f"Bearer {admin}"}
         self.scheduler = {"Authorization": f"Bearer {scheduler}"}
@@ -46,6 +48,16 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
         maintenance = await self.client.post("/api/maintain", headers=self.scheduler, json={})
         self.assertEqual(maintenance.status_code, 200)
         self.assertEqual(maintenance.json()["running"], 0)
+
+    async def test_missing_journal_is_never_recreated_by_status_or_scheduler(self):
+        path = self.path.parent / "state" / "state.sqlite3"
+        path.rename(path.with_suffix(".offline"))
+        status = await self.client.get("/api/status", headers=self.admin)
+        self.assertEqual(status.status_code, 400)
+        for endpoint in ("maintain", "tick"):
+            response = await self.client.post(f"/api/{endpoint}", headers=self.scheduler, json={})
+            self.assertEqual(response.status_code, 400)
+        self.assertFalse(path.exists())
 
     async def test_job_overrides_persist_only_on_save_and_stale_edits_are_rejected(self):
         draft = (await self.client.get("/api/config", headers=self.admin)).json()

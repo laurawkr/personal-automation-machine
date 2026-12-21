@@ -25,7 +25,7 @@ def approved(comments: list[Comment], reviewer: str, command: str) -> bool:
     for c in reversed(comments):
         if c.author != reviewer:
             continue
-        if c.editor != reviewer or c.text == "PAM STOP":
+        if c.editor != reviewer or c.text.split() == ["PAM", "STOP"]:
             return False
         if c.text == command:
             return True
@@ -46,18 +46,42 @@ class Work:
     key: str
 
     @property
-    def command(self) -> str:
-        return f"PAM RUN {self.key[:20]}"
+    def repo_alias(self) -> str:
+        return _only(self.issue.labels, "pam-repo-")
 
-    def request(self, revision: str = "") -> str:
-        target = ""
-        if self.repo:
-            target = f"\nSource selection: {self.repo.slug} ({self.repo.base} @ {revision}), {', '.join(self.repo.files)}."
+    def request(self, command: str) -> str:
+        source = f", including selected files from {self.repo_alias}" if self.repo else ""
         return (
-            f"Review {self.agent.name} / {self.job_id} using {self.model.provider} / {self.model.model}."
-            f"{target}\nThe issue summary and description and any selected files go to this provider."
-            f"\nTo approve this revision, comment exactly:\n{self.command}\nTo withdraw, comment PAM STOP."
+            f"Review the {self.job_id} job. PAM will send the instructions, issue summary "
+            f"and description to {self.model.provider}{source}.\nInspect locally with pam show {self.key}"
+            f"\nTo approve this request, comment exactly:\n{command}\nTo withdraw, comment PAM STOP."
         )
+
+    def preview(self, revision: str) -> str:
+        lines = [f"{self.issue.key} / {self.job_id} / {self.model.provider} / {self.model.model}"]
+        if self.repo:
+            lines.extend([f"{self.repo.slug} @ {self.repo.base} ({revision})", *self.repo.files])
+        return "\n".join(lines)
+
+
+class ApprovalRequest(Schema):
+    comment_id: str = Field(pattern=r"^[1-9][0-9]{0,18}$")
+    command: str = Field(pattern=r"^PAM RUN [0-9a-f]{32}$")
+    revision: str = Field(pattern=r"^(?:[0-9a-f]{40})?$")
+    preview: str
+
+    def replies(self, work: Work, comments: list[Comment]) -> list[Comment]:
+        # Only decisions following the original, intact request count.
+        for index, comment in enumerate(comments):
+            if comment.id == self.comment_id:
+                if (
+                    comment.author == comment.editor == work.agent.account_id
+                    and comment.text == work.request(self.command)
+                    and self.preview == work.preview(self.revision)
+                ):
+                    return comments[index + 1 :]
+                break
+        raise Held("Approval request is missing or changed")
 
 
 def _only(labels: tuple[str, ...], prefix: str) -> str:

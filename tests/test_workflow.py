@@ -10,9 +10,9 @@ import httpx
 import yaml
 
 from pam_agent.config import Config, Settings
-from pam_agent.controller import Controller
+from pam_agent.controller import Controller, journal
 from pam_agent.delivery import delivery
-from pam_agent.jira import Comment, Issue, JiraClient, JiraError
+from pam_agent.jira import Comment, Issue, JiraClient, JiraError, _comment, _document
 from pam_agent.workflow import Held, route
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "pam.example.yaml"
@@ -31,6 +31,7 @@ class WorkflowTests(unittest.TestCase):
         path.write_text(yaml.safe_dump(data))
         path.chmod(0o600)
         self.settings = Settings(path)
+        journal(self.settings, self.settings.read()[0], initialize=True)
         self.enterContext(
             patch.dict(
                 os.environ,
@@ -44,6 +45,7 @@ class WorkflowTests(unittest.TestCase):
         self.http = self.enterContext(httpx.Client(transport=transport))
         self.controller = Controller(self.settings, self.http)
         self.jira = Mock(spec=JiraClient)
+        self.jira.comment.side_effect = self.post_comment
         self.generate = self.enterContext(patch("pam_agent.controller.generate"))
         self.enterContext(
             patch("pam_agent.controller.GitHubClient.revision", return_value=REVISION)
@@ -51,6 +53,13 @@ class WorkflowTests(unittest.TestCase):
         self.snapshot = self.enterContext(
             patch("pam_agent.controller.read_snapshot", return_value=(REVISION, FILES))
         )
+
+    def post_comment(self, key, message):
+        comments = self.jira.comments.return_value
+        author = self.jira.issue.return_value.assignee
+        comment_id = str(len(comments) + 1)
+        comments.append(Comment(comment_id, author, message, author))
+        return comment_id
 
     def request(self, agent, job, *labels, key="DEMO-1"):
         issue = Issue(
@@ -65,7 +74,8 @@ class WorkflowTests(unittest.TestCase):
         self.jira.comments.return_value = []
         work = route(self.controller.config, "example", agent, issue)
         self.assertEqual(self.controller.process(self.jira, work), "requested")
-        self.assertIn(work.command, self.jira.comment.call_args.args[1])
+        self.command = self.controller.approval(work.key).command
+        self.assertIn(self.command, self.jira.comment.call_args.args[1])
         self.jira.comment.reset_mock()
         return work
 
@@ -107,7 +117,7 @@ class WorkflowTests(unittest.TestCase):
         work = self.request("editor", "market-research")
         state = self.controller.state
         count.assert_not_called()
-        self.approve(work.command)
+        self.approve(self.command)
 
         def generate(*args, **kwargs):
             self.assertEqual(
@@ -126,7 +136,7 @@ class WorkflowTests(unittest.TestCase):
     def test_unaffordable_work_is_deferred_and_timeout_keeps_full_hold(self):
         count = self.metered()
         work = self.request("editor", "article")
-        self.approve(work.command)
+        self.approve(self.command)
         state = self.controller.state
         count.return_value = 272_001
         with self.assertRaises(Held):
@@ -153,7 +163,7 @@ class WorkflowTests(unittest.TestCase):
         ]:
             with self.subTest(job=job):
                 work = self.request("editor", job, key=key)
-                self.approve(work.command)
+                self.approve(self.command)
                 self.generate.return_value = f"Findings from {SOURCE}"
                 self.assertEqual(self.controller.process(self.jira, work), "dispatched")
                 args = self.generate.call_args.kwargs
@@ -164,7 +174,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_fabricated_source_is_held_without_posting_draft(self):
         work = self.request("editor", "article")
-        self.approve(work.command)
+        self.approve(self.command)
         self.generate.return_value = f"Claims from {SOURCE} and https://example.org/unverified"
         with self.assertRaises(Held):
             self.controller.process(self.jira, work)
@@ -173,7 +183,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_scope_reassignment_and_revocation_block_generation(self):
         work = self.request("editor", "article")
-        self.approve(work.command)
+        self.approve(self.command)
         for changed in [
             replace(work.issue, key="OTHER-1"),
             replace(work.issue, assignee="example-analyst"),
@@ -190,7 +200,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_restart_after_unconfirmed_comment_never_repeats_model_or_write(self):
         work = self.request("editor", "market-research")
-        self.approve(work.command)
+        self.approve(self.command)
         self.generate.return_value = "No trend established."
         self.jira.comment.side_effect = JiraError("No confirmation")
         with self.assertRaises(JiraError):
@@ -203,7 +213,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_plan_requires_second_approval_and_routes_dependencies_once(self):
         work = self.request("planner", "plan")
-        self.approve(work.command)
+        self.approve(self.command)
         self.generate.return_value = json.dumps(
             {
                 "tasks": [
@@ -244,16 +254,90 @@ class WorkflowTests(unittest.TestCase):
 
     def test_new_source_revision_blocks_model_disclosure(self):
         work = self.request("engineer", "implement", "pam-repo-site")
-        self.approve(work.command)
+        self.approve(self.command)
         self.snapshot.return_value = ("b" * 40, FILES)
         with self.assertRaises(Held):
             self.controller.process(self.jira, work)
         self.generate.assert_not_called()
         self.jira.comment.assert_not_called()
 
+    def test_fresh_journal_requires_new_approval_even_with_prior_jira_history(self):
+        work = self.request("engineer", "implement", "pam-repo-site")
+        self.approve(self.command)
+        data = yaml.safe_load(self.settings.path.read_bytes())
+        data["runtime"]["state_dir"] = "other"
+        self.settings.path.write_text(yaml.safe_dump(data))
+        journal(self.settings, self.settings.read()[0], initialize=True)
+        second = Controller(self.settings, self.http)
+        with patch("pam_agent.controller.GitHubClient.revision", return_value="b" * 40):
+            self.assertEqual(second.process(self.jira, work), "requested")
+        self.assertNotEqual(self.command, second.approval(work.key).command)
+        with self.assertRaises(Held):
+            second.process(self.jira, work)
+        self.snapshot.assert_not_called()
+        self.generate.assert_not_called()
+
+    def test_jira_round_trip_accepts_plain_approval_then_honors_formatted_stop(self):
+        work = self.request("editor", "article")
+        self.approve(self.command)
+        self.approve("  PAM STOP  ")
+        history = []
+        for item in self.jira.comments.return_value:
+            body = _document(item.text)
+            if item.text.strip() == "PAM STOP":
+                body["content"][0]["content"][0]["marks"] = [{"type": "strong"}]
+            history.append(
+                _comment(
+                    {
+                        "id": item.id,
+                        "author": {"accountId": item.author},
+                        "body": body,
+                        "created": "2026-01-01T10:00:00Z",
+                        "updated": "2026-01-01T10:00:00Z",
+                    }
+                )
+            )
+        self.jira.comments.return_value = history[:2]
+        self.controller.verify(self.jira, work)
+        self.jira.comments.return_value = history
+        with self.assertRaises(Held):
+            self.controller.process(self.jira, work)
+        self.generate.assert_not_called()
+
+    def test_approval_requires_intact_request_and_later_reviewer_comment(self):
+        work = self.request("editor", "article")
+        self.approve(self.command)
+        request, approval = self.jira.comments.return_value
+        for history in [
+            [approval],
+            [approval, request],
+            [replace(request, text="edited"), approval],
+            [replace(request, author="other"), approval],
+            [replace(request, id="99"), approval],
+        ]:
+            self.jira.comments.return_value = history
+            with self.assertRaises(Held):
+                self.controller.process(self.jira, work)
+        self.generate.assert_not_called()
+
+    def test_source_details_and_review_are_local_only(self):
+        work = self.request("reviewer", "inspect", "pam-repo-site")
+        preview = delivery(self.controller, work.key)
+        self.assertIn("selected files from site", self.jira.comments.return_value[0].text)
+        for private in (REVISION, work.repo.slug, *work.repo.files, work.model.model):
+            self.assertIn(private, preview)
+            self.assertNotIn(private, self.jira.comments.return_value[0].text)
+        self.approve(self.command)
+        self.generate.return_value = "Internal source review of src/index.ts"
+        self.assertEqual(self.controller.process(self.jira, work), "dispatched")
+        self.assertNotIn("src/index.ts", self.jira.comment.call_args.args[1])
+        self.assertEqual(delivery(self.controller, work.key), self.generate.return_value)
+        with self.assertRaises(Held):
+            delivery(self.controller, work.key, "0" * 64)
+
     def test_exact_diff_approval_and_one_publication_even_if_jira_fails(self):
         work = self.request("engineer", "implement", "pam-repo-site")
-        self.approve(work.command)
+        self.approve(self.command)
         changes = {"src/index.ts": "export const page = 2;\n"}
         self.generate.return_value = json.dumps({"changes": changes})
         self.assertEqual(self.controller.process(self.jira, work), "dispatched")
@@ -271,6 +355,7 @@ class WorkflowTests(unittest.TestCase):
         publisher.publish.assert_not_called()
         self.jira.comment.side_effect = JiraError("No confirmation")
         self.assertIn(url, delivery(self.controller, work.key, fingerprint))
+        self.assertNotIn(url, self.jira.comment.call_args.args[1])
         with self.assertRaises(Held):
             delivery(self.controller, work.key, fingerprint)
         publisher.publish.assert_called_once()

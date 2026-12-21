@@ -26,7 +26,10 @@ PAM is a GPT assistant. It’s set up to act as a Jira user, providing tailored 
    export PAM_CONFIG="$HOME/.config/pam/settings.yaml"
    install -d -m 700 "$(dirname "$PAM_CONFIG")"
    test -e "$PAM_CONFIG" || install -m 600 pam.example.yaml "$PAM_CONFIG"
+   pam init
    ```
+
+   Run `pam init` once with dispatch off to create or upgrade the journal (SQLite 3.35+). Keep one persistent state directory on the controller. If it goes missing, restore it from backup. Never schedule `pam init`.
 
    When you open a new terminal, activate `.venv` and set `PAM_CONFIG` again.
 
@@ -52,7 +55,9 @@ PAM is a GPT assistant. It’s set up to act as a Jira user, providing tailored 
 6. Assign Kelly a `Ready` ticket labeled `pam-job-article`. Include the source text and links in the description. PAM doesn’t fetch the pages for you.
 7. Run `pam tick`. Kelly will ask for approval in a Jira comment. The reviewer copies the exact `PAM RUN …` command into a new comment. Run `pam tick` again to have Kelly post her draft. The reviewer can withdraw approval with `PAM STOP` before that second run.
 
-For code changes, configure the `site` repository in `settings.yaml` and assign the engineer a ticket with both `pam-job-implement` and `pam-repo-site` labels. Use the `pam show` command from the Jira comment to review the changes locally before opening a pull request. PAM never merges changes.
+For code changes, configure the `site` repository in `settings.yaml` and assign the engineer a ticket with both `pam-job-implement` and `pam-repo-site` labels. Jira shows the alias. Use `pam show` from the Jira comment to check the files and revision locally before approving. If the revision changes or the request expires, add a new label such as `pam-attempt-2` to request fresh approval.
+
+Run `pam show` again to read the review or inspect the proposed changes before opening a pull request. PAM never merges changes.
 
 With Airflow, schedule `pam tick` to poll Jira and run `pam maintain` daily to clean up old runs. Check disk space and stalled jobs with `pam health` or the **System** tab. If you configure a monthly OpenAI budget in PAM, both show estimated spending and the remaining balance.
 

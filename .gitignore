@@ -19,6 +19,8 @@ dist/
 *.local.*
 !.github/
 config.*
+settings.yaml
+settings.yml
 pam.yaml
 pam.yml
 pam-*.yaml
