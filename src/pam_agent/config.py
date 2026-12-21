@@ -25,6 +25,29 @@ class Schema(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, strict=True)
 
 
+class TokenRates(Schema):
+    input_cents_per_million: int = Field(gt=0, le=1_000_000)
+    output_cents_per_million: int = Field(gt=0, le=1_000_000)
+
+    def cost_microusd(self, inputs: int, outputs: int) -> int:
+        # Round up once per request to avoid losing fractional cents across small jobs.
+        units = inputs * self.input_cents_per_million + outputs * self.output_cents_per_million
+        return (units + 99) // 100
+
+
+class Budget(Schema):
+    monthly_usd: int = Field(gt=0, le=1_000_000)
+    other_usd: int = Field(default=0, ge=0)
+    pipeline_usd: int = Field(ge=0)
+    rates: dict[str, TokenRates] = Field(min_length=1, max_length=64)
+
+    @model_validator(mode="after")
+    def allocation(self) -> Self:
+        if self.pipeline_usd + self.other_usd > self.monthly_usd:
+            raise ValueError("Combined allocations exceed the monthly budget")
+        return self
+
+
 class Model(Schema):
     provider: Literal["openai", "anthropic"]
     model: Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,119}$")]
@@ -99,6 +122,7 @@ class Config(Schema):
     version: Literal[1]
     default_model: Alias
     runtime: Runtime
+    budget: Budget | None = None
     models: dict[Alias, Model] = Field(min_length=1, max_length=64)
     agents: dict[Alias, Agent] = Field(min_length=1, max_length=50)
     projects: dict[Alias, Project] = Field(min_length=1, max_length=50)
@@ -109,6 +133,11 @@ class Config(Schema):
 
     @model_validator(mode="after")
     def links(self) -> Self:
+        if self.budget and any(
+            model.provider != "openai" or model.model not in self.budget.rates
+            for model in self.models.values()
+        ):
+            raise ValueError("Budgeting requires an OpenAI rate for every configured model")
         refs = {self.default_model}
         accounts = set()
         tokens = set()

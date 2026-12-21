@@ -4,6 +4,7 @@ import json
 import os
 import re
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
@@ -11,9 +12,9 @@ import httpx
 from .config import Config, Settings
 from .github import GitHubClient, check_text
 from .jira import JiraClient
-from .models import generate
+from .models import count_input, generate
 from .source import read_snapshot
-from .state import State
+from .state import BudgetExceeded, State
 from .workflow import Held, Plan, Work, approved, article_sources, digest, prompts, route
 
 
@@ -35,7 +36,20 @@ def journal(settings: Settings, config: Config) -> State:
     root = Path(runtime.state_dir).expanduser()
     if not root.is_absolute():
         root = settings.path.parent / root
-    return State(root, retention_days=runtime.retention_days, min_free_mb=runtime.min_free_mb)
+    return State(
+        root,
+        retention_days=runtime.retention_days,
+        min_free_mb=runtime.min_free_mb,
+        budget=config.budget,
+    )
+
+
+@dataclass(frozen=True)
+class Prepared:
+    instructions: str
+    content: str
+    base: str | None
+    files: dict[str, str]
 
 
 class Controller:
@@ -79,7 +93,9 @@ class Controller:
             if command and not approved(comments, work.project.reviewer_id, command):
                 raise Held("Missing or revoked approval")
 
-    def _claim(self, work: Work, key: str, action: str) -> bool:
+    def _claim(
+        self, work: Work, key: str, action: str, reserve_microusd: int | None = None
+    ) -> bool:
         return self.state.claim(
             key,
             work.project_id,
@@ -88,6 +104,7 @@ class Controller:
             work.model.model if key == work.key else "local",
             limit=self.config.runtime.max_concurrent,
             daily_limit=work.agent.daily_limit,
+            reserve_microusd=reserve_microusd,
         )
 
     def process(self, jira: JiraClient, work: Work) -> str:
@@ -120,11 +137,61 @@ class Controller:
             self.state.finish(key, "review", detail=issue.key)
             return "requested"
         self.verify(jira, work)
-        if not self._claim(work, work.key, work.job_id):
+        try:
+            return self._dispatch(jira, work)
+        except BudgetExceeded:
+            return "deferred"
+
+    def _dispatch(self, jira: JiraClient, work: Work) -> str:
+        issue = work.issue
+        if not self.state.can_prepare(
+            work.agent_id,
+            limit=self.config.runtime.max_concurrent,
+            daily_limit=work.agent.daily_limit,
+        ):
+            return "skipped"
+        model = work.model
+        budget = self.config.budget
+        rate = budget.rates[model.model] if budget else None
+        if rate and self.state.available_microusd() < rate.cost_microusd(0, model.max_tokens):
+            return "deferred"
+        token = secret(model.token_env)
+        prepared = self._prepare(jira, work, token)
+        reservation = None
+        if rate:
+            inputs = count_input(
+                self.http,
+                model=model.model,
+                token=token,
+                instructions=prepared.instructions,
+                content=prepared.content,
+            )
+            if inputs > 272_000:
+                raise Held("Input outside the standard short-context rate")
+            reservation = rate.cost_microusd(inputs, model.max_tokens)
+            self.verify(jira, work)
+
+            def on_usage(input_tokens: int, output_tokens: int) -> None:
+                self.state.settle(work.key, rate.cost_microusd(input_tokens, output_tokens))
+
+        else:
+            on_usage = None
+
+        if not self._claim(work, work.key, work.job_id, reservation):
             return "skipped"
         writing = False
         try:
-            message = self._generate(jira, work)
+            response = generate(
+                self.http,
+                provider=model.provider,
+                model=model.model,
+                token=token,
+                max_tokens=model.max_tokens,
+                instructions=prepared.instructions,
+                content=prepared.content,
+                on_usage=on_usage,
+            )
+            message = self._draft(work, prepared, response, token)
             self.verify(jira, work)
             writing = True
             jira.comment(issue.key, message)
@@ -135,12 +202,11 @@ class Controller:
         self.state.finish(work.key, "review", detail=issue.key)
         return "dispatched"
 
-    def _generate(self, jira: JiraClient, work: Work) -> str:
+    def _prepare(self, jira: JiraClient, work: Work, token: str) -> Prepared:
         issue = work.issue
         files = {}
         base = None
         model = work.model
-        token = secret(model.token_env)
         if model.model.startswith("replace-"):
             raise Held("Configure a model ID")
         check_text(issue.summary + "\n" + issue.description, token)
@@ -159,15 +225,11 @@ class Controller:
         instructions, content = prompts(self.config, work, files)
         check_text(instructions, token)
         guard_credentials(instructions, content)
-        response = generate(
-            self.http,
-            provider=model.provider,
-            model=model.model,
-            token=token,
-            max_tokens=model.max_tokens,
-            instructions=instructions,
-            content=content,
-        )
+        return Prepared(instructions, content, base, files)
+
+    def _draft(self, work: Work, prepared: Prepared, response: str, token: str) -> str:
+        issue = work.issue
+        files = prepared.files
         guard_credentials(response)
         kind = work.job.kind
         if kind == "code":
@@ -183,7 +245,7 @@ class Controller:
                 "project": work.project_id,
                 "agent": work.agent_id,
                 "issue": issue.key,
-                "base": base,
+                "base": prepared.base,
                 "changes": changes,
             }
             self.state.save_proposal(work.key, json.dumps(payload, ensure_ascii=False))
@@ -255,12 +317,13 @@ class Controller:
         limits = self.config.runtime
         if not limits.dispatch:
             raise Held("Dispatch disabled")
-        counts = {"dispatched": 0, "requested": 0, "skipped": 0, "failed": 0}
+        counts = {"dispatched": 0, "requested": 0, "skipped": 0, "deferred": 0, "failed": 0}
         deadline = time.monotonic() + 240
 
         def full() -> bool:
             return time.monotonic() >= deadline or (
-                counts["requested"] + counts["dispatched"] + counts["failed"] >= limits.max_items
+                counts["requested"] + counts["dispatched"] + counts["failed"] + counts["deferred"]
+                >= limits.max_items
             )
 
         for project_id, p in self.config.projects.items():

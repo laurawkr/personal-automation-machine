@@ -49,6 +49,25 @@ A separate `PAM PLAN …` decision creates child tasks. Each task requires its o
 
 For articles, include source material and original URLs in the description. PAM checks that cited URLs come from that description. It does not fetch pages or verify facts. Drafts stay in Jira for editorial review.
 
+## Limit monthly model spending
+
+For an OpenAI-only installation, add an optional top-level `budget` to the private file. Replace the illustrative ID and values below with [standard short-context rates](https://developers.openai.com/api/docs/pricing) in **US cents per million tokens** for every model ID. Use models that support explicit cache control. The settings screen restricts model selection to priced IDs. Only a local file edit can change the budget or rates.
+
+```yaml
+budget:
+  monthly_usd: 100
+  other_usd: 30
+  pipeline_usd: 60
+  rates:
+    example-model:
+      input_cents_per_million: 125
+      output_cents_per_million: 750
+```
+
+All projects and agents using one journal share `pipeline_usd` per UTC calendar month. After approval, PAM submits the prompt for token counting, rejects inputs above 272,000 tokens and reserves the estimated input cost plus the full output allowance before generation. Jobs that cannot fit are deferred. Reported token usage replaces the reservation. Missing usage leaves the full amount held for that month, even after run history expires.
+
+The System screen and `pam health` show estimates from this journal. External spending (`other_usd`) and any unallocated balance stay outside the pipeline. Keep the journal when upgrading, check rates before enabling dispatch and set a separate provider spending limit. PAM cannot see other clients, earlier unmetered usage or provider price changes.
+
 ## Review code before opening a PR
 
 PAM reads up to ten ordinary text files totaling 128 KiB from an immutable revision. Changes stay in the private journal. No checkout, project hooks, generated code, builds or repository tests run on the controller. Validate the diff in an isolated environment. Check the destination's push and PR workflows before publishing.

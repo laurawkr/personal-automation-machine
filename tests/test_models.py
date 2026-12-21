@@ -1,9 +1,10 @@
 import json
 import unittest
+from unittest.mock import Mock
 
 import httpx
 
-from pam_agent.models import ModelError, generate
+from pam_agent.models import ModelError, count_input, generate
 
 
 class ModelTests(unittest.TestCase):
@@ -139,3 +140,88 @@ class ModelTests(unittest.TestCase):
             with self.subTest(values=values.keys()), self.assertRaises(ModelError):
                 self.run_model(None, **values)
         self.assertFalse(self.requests)
+
+    def test_count_uses_exact_prompt_and_rejects_invalid_responses(self):
+        options = dict(
+            model="example", token="temporary-value", instructions="Draft", content="Text"
+        )
+        valid = {"object": "response.input_tokens", "input_tokens": 13}
+        reply = valid
+
+        def handle(request):
+            self.requests.append(request)
+            return httpx.Response(200, json=reply)
+
+        with httpx.Client(transport=httpx.MockTransport(handle)) as http:
+            self.assertEqual(count_input(http, **options), 13)
+            (request,) = self.requests
+            self.assertEqual(request.method, "POST")
+            self.assertEqual(str(request.url), "https://api.openai.com/v1/responses/input_tokens")
+            self.assertEqual(request.headers["authorization"], "Bearer temporary-value")
+            self.assertEqual(
+                json.loads(request.content),
+                {"model": "example", "instructions": "Draft", "input": "Text"},
+            )
+            with self.assertRaises(ModelError):
+                count_input(http, **(options | {"content": options["token"]}))
+            self.assertEqual(len(self.requests), 1)
+            for reply in [valid | {"input_tokens": False}, {"input_tokens": 13}]:
+                with self.subTest(reply=reply), self.assertRaises(ModelError):
+                    count_input(http, **options)
+
+    def test_meter_before_parsing_final_text_including_refusals_and_incomplete_output(self):
+        for status, kind in [
+            ("completed", "output_text"),
+            ("completed", "refusal"),
+            ("incomplete", "output_text"),
+        ]:
+            with self.subTest(status=status, kind=kind):
+                record = Mock()
+                response = httpx.Response(
+                    200,
+                    json={
+                        "status": status,
+                        "service_tier": "default",
+                        "usage": {
+                            "input_tokens": 36,
+                            "output_tokens": 18,
+                            "output_tokens_details": {"reasoning_tokens": 12},
+                        },
+                        "output": [
+                            {
+                                "type": "message",
+                                "status": status,
+                                "content": [{"type": kind, "text": "Draft"}],
+                            }
+                        ],
+                    },
+                )
+                if status == "completed" and kind == "output_text":
+                    self.assertEqual(self.run_model(response, on_usage=record), "Draft")
+                else:
+                    with self.assertRaises(ModelError):
+                        self.run_model(response, on_usage=record)
+                record.assert_called_once_with(36, 18)
+                payload = json.loads(self.requests[-1].content)
+                self.assertEqual(payload["service_tier"], "default")
+                self.assertEqual(payload["prompt_cache_options"], {"mode": "explicit"})
+
+    def test_unverifiable_charges_leave_reservation_unsettled(self):
+        usage = {"input_tokens": 8, "output_tokens": 1}
+        record = Mock()
+        with self.assertRaises(ModelError):
+            self.run_model(None, "anthropic", on_usage=record)
+        self.assertFalse(self.requests)
+        for tier, counts in [
+            ("priority", usage),
+            (None, usage),
+            ("default", None),
+            ("default", {"input_tokens": 1}),
+            ("default", usage | {"input_tokens": -1}),
+            ("default", usage | {"input_tokens": 0}),
+            ("default", usage | {"output_tokens": True}),
+        ]:
+            with self.subTest(tier=tier, usage=counts), self.assertRaises(ModelError):
+                response = httpx.Response(200, json={"service_tier": tier, "usage": counts})
+                self.run_model(response, on_usage=record)
+        record.assert_not_called()

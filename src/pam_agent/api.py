@@ -111,7 +111,9 @@ def create_app(settings: Settings) -> FastAPI:
 
     @app.post("/api/maintain")
     def maintain():
-        return journal(settings, settings.read()[0]).maintain()
+        report = journal(settings, settings.read()[0]).maintain()
+        report.pop("budget", None)
+        return report
 
     @app.post("/api/tick")
     def tick():

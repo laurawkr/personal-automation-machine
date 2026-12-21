@@ -13,6 +13,8 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+from .config import Budget
+
 _STALE = 6 * 3600
 _MAX_CLAIMS = 250_000
 _MAX_HISTORY = 2_000
@@ -24,6 +26,14 @@ _TERMINAL = {"succeeded", "failed", "blocked", "review", "uncertain"}
 
 class StateError(RuntimeError):
     pass
+
+
+class BudgetExceeded(StateError):
+    pass
+
+
+def _month(timestamp: float) -> str:
+    return time.strftime("%Y-%m", time.gmtime(timestamp))
 
 
 def _private(path: Path, *, directory: bool) -> None:
@@ -48,12 +58,20 @@ def _alive(pid: int) -> bool:
 
 
 class State:
-    def __init__(self, root: Path, *, retention_days: int = 14, min_free_mb: int = 512):
+    def __init__(
+        self,
+        root: Path,
+        *,
+        retention_days: int = 14,
+        min_free_mb: int = 512,
+        budget: Budget | None = None,
+    ):
         if retention_days < 1 or min_free_mb < 0:
             raise ValueError("Invalid retention or free-space threshold.")
         self.root = Path(root).absolute()
         self.retention_days = retention_days
         self.min_free_mb = min_free_mb
+        self.budget = budget
         if self.root.resolve() != self.root:
             raise StateError("State path must not traverse links or parent references.")
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -63,6 +81,14 @@ class State:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX)
             self._initialize()
+            if budget:
+                # The monthly ledger must outlive pruning of individual runs.
+                with self._db(write=True) as db:
+                    db.execute(
+                        "CREATE TABLE IF NOT EXISTS charges ("
+                        "key TEXT PRIMARY KEY, month TEXT NOT NULL, reserved INTEGER NOT NULL, "
+                        "billed INTEGER) WITHOUT ROWID"
+                    )
         finally:
             os.close(lock)
 
@@ -150,6 +176,59 @@ class State:
                 db.execute("SELECT 1 FROM claims WHERE digest=?", (digest,)).fetchone() is not None
             )
 
+    def _balance(self, db: sqlite3.Connection, month: str) -> dict:
+        budget = self.budget
+        if budget is None:
+            raise StateError("Monthly budget not configured.")
+        spent, held, overruns = db.execute(
+            "SELECT coalesce(sum(billed), 0), "
+            "coalesce(sum(reserved) FILTER (WHERE billed IS NULL), 0), "
+            "count(*) FILTER (WHERE billed > reserved) "
+            "FROM charges WHERE month=?",
+            (month,),
+        ).fetchone()
+        return {
+            "month": month,
+            "monthly_usd": budget.monthly_usd,
+            "other_usd": budget.other_usd,
+            "pipeline_usd": budget.pipeline_usd,
+            "buffer_usd": budget.monthly_usd - budget.other_usd - budget.pipeline_usd,
+            "spent_microusd": spent,
+            "reserved_microusd": held,
+            "overruns": overruns,
+            "available_microusd": max(0, budget.pipeline_usd * 1_000_000 - spent - held),
+        }
+
+    def available_microusd(self) -> int:
+        with self._db() as db:
+            return self._balance(db, _month(time.time()))["available_microusd"]
+
+    def can_prepare(self, agent: str, *, limit: int, daily_limit: int) -> bool:
+        """Skip source reads and token counting when a local limit already blocks work."""
+        self._check_space()
+        with self._db() as db:
+            if db.execute("SELECT count(*) FROM claims").fetchone()[0] >= _MAX_CLAIMS:
+                raise StateError("Claim history at capacity. Pause intake for review.")
+            active = db.execute("SELECT count(*) FROM runs WHERE status='running'").fetchone()[0]
+            today = db.execute(
+                "SELECT calls FROM usage WHERE day=? AND agent=?",
+                (int(time.time()) // 86400, agent),
+            ).fetchone()
+            return active < limit and (today is None or today[0] < daily_limit)
+
+    def settle(self, key: str, cost_microusd: int) -> None:
+        if type(cost_microusd) is not int or cost_microusd < 0:
+            raise ValueError("Invalid usage cost.")
+        with self._db(write=True) as db:
+            result = db.execute(
+                "UPDATE charges SET billed=? WHERE key=? AND billed IS NULL RETURNING reserved",
+                (cost_microusd, key),
+            ).fetchone()
+            if result is None:
+                raise StateError("No outstanding reservation for this job.")
+        if cost_microusd > result[0]:
+            raise StateError("Reported usage exceeded the reservation. Check pricing and limits.")
+
     def claim(
         self,
         key: str,
@@ -160,6 +239,7 @@ class State:
         *,
         limit: int = 1,
         daily_limit: int = 20,
+        reserve_microusd: int | None = None,
     ) -> bool:
         fields = (key, project, agent, job, model)
         if (
@@ -190,6 +270,17 @@ class State:
                 )
                 if not counted.rowcount:
                     return False
+                if self.budget:
+                    if type(reserve_microusd) is not int or reserve_microusd <= 0:
+                        raise StateError("Generation requires a cost reservation.")
+                    month = _month(now)
+                    if reserve_microusd > self._balance(db, month)["available_microusd"]:
+                        # Roll back the daily counter too, so a deferred job can run later.
+                        raise BudgetExceeded("Insufficient monthly budget.")
+                    db.execute(
+                        "INSERT INTO charges (key, month, reserved) VALUES (?, ?, ?)",
+                        (key, month, reserve_microusd),
+                    )
             db.execute("INSERT INTO claims VALUES (?)", (digest,))
             db.execute(
                 "INSERT INTO runs VALUES (?, ?, ?, ?, ?, 'running', '', ?, NULL, ?)",
@@ -258,10 +349,13 @@ class State:
             claims = db.execute("SELECT count(*) FROM claims").fetchone()[0]
             used = db.execute("SELECT coalesce(sum(size), 0) FROM proposals").fetchone()[0]
             healthy = db.execute("PRAGMA quick_check(1)").fetchone()[0] == "ok"
+            balance = self._balance(db, _month(time.time())) if self.budget else None
         free = self._free_mb()
         return {
+            **({"budget": balance} if balance else {}),
             "ok": healthy
             and not (stale or uncertain)
+            and not (balance and balance["overruns"])
             and free >= self.min_free_mb
             and claims < _MAX_CLAIMS
             and used <= _TOTAL_PROPOSAL_BYTES - _PROPOSAL_BYTES,
@@ -279,6 +373,8 @@ class State:
     def maintain(self) -> dict:
         now = int(time.time())
         with self._db(write=True) as db:
+            if self.budget:
+                db.execute("DELETE FROM charges WHERE month < ?", (_month(now - 62 * 86400),))
             db.execute("DELETE FROM usage WHERE day < ?", (now // 86400 - self.retention_days,))
             old = db.execute(
                 "SELECT key, pid FROM runs WHERE status='running' AND started <= ?", (now - _STALE,)

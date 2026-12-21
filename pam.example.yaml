@@ -14,9 +14,9 @@ models:
     token_env: PAM_OPENAI_KEY
     max_tokens: 2048
   writing:
-    provider: anthropic
+    provider: openai
     model: replace-writing-model
-    token_env: PAM_ANTHROPIC_KEY
+    token_env: PAM_OPENAI_KEY
     max_tokens: 4096
   engineering:
     provider: openai

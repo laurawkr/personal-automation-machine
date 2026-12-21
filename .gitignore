@@ -21,6 +21,8 @@ dist/
 config.*
 pam.yaml
 pam.yml
+pam-*.yaml
+pam-*.yml
 state/
 runtime/
 workspaces/

@@ -181,7 +181,9 @@ function modelView(alias, binding) {
   }
   return el('div', 'stack',
     section(alias, text('Changing the model ID applies to all jobs using this alias.'),
-      field('Provider model ID', binding, 'model'),
+      field('Provider model ID', binding, 'model', {
+        choices: config.budget ? Object.keys(config.budget.rates).map(id => [id, id]) : undefined,
+      }),
       facts({
         Provider: binding.provider, 'Token variable': binding.token_env,
         'Output token limit': binding.max_tokens, 'System default': alias === config.default_model ? 'Yes' : 'No',
@@ -206,6 +208,28 @@ function projectView(id, project) {
       })), ...cards);
 }
 
+function budgetView(budget) {
+  const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format;
+  const estimate = micros => micros > 0 && micros < 10000 ? '<$0.01' : usd(micros / 1e6);
+  // Round down so a partial cent cannot appear as spendable credit.
+  const available = Math.floor(budget.available_microusd / 10000) / 100;
+  return section('Monthly budget · ' + budget.month + ' UTC',
+    text('PAM estimates its own usage locally. Other spending is a planned allocation.'),
+    el('div', 'grid',
+      facts({
+        'PAM limit': usd(budget.pipeline_usd),
+        'Estimated spend': estimate(budget.spent_microusd),
+        'Pending holds': estimate(budget.reserved_microusd),
+        'Charges above estimate': budget.overruns,
+        'Available to PAM': el('strong', '', usd(available)),
+      }),
+      facts({
+        'Total budget': usd(budget.monthly_usd),
+        'Other spending': usd(budget.other_usd),
+        'Unallocated': usd(budget.buffer_usd),
+      })));
+}
+
 function systemView() {
   const health = status?.health;
   const activity = (status?.recent || []).map(run => {
@@ -224,6 +248,7 @@ function systemView() {
       Claims: health.claims + ' / ' + health.claim_capacity,
       'Proposal storage': health.proposal_bytes + ' / ' + health.proposal_capacity + ' bytes',
     }) : text('Status unavailable. Try refreshing.')),
+    ...(health?.budget ? [budgetView(health.budget)] : []),
     section('Runtime limits', facts({
       Dispatch: config.runtime.dispatch ? 'Enabled' : 'Disabled', 'State directory': config.runtime.state_dir,
       'Items per poll': config.runtime.max_items,

@@ -8,9 +8,16 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from pam_agent.state import State, StateError
+from pam_agent.config import Budget
+from pam_agent.state import BudgetExceeded, State, StateError
 
 FIELDS = ("sample", "writer", "article", "default")
+BUDGET = Budget(
+    monthly_usd=10,
+    other_usd=7,
+    pipeline_usd=1,
+    rates={"default": {"input_cents_per_million": 35, "output_cents_per_million": 170}},
+)
 
 
 class StateTests(unittest.TestCase):
@@ -88,6 +95,51 @@ class StateTests(unittest.TestCase):
         self.assertTrue(self.state.completed("one"))
         self.assertFalse(self.state.claim("one", *FIELDS))
 
+    def test_parallel_workers_cannot_reserve_the_same_balance(self):
+        def claim(key):
+            state = State(self.root, min_free_mb=0, budget=BUDGET)
+            try:
+                return state.claim(
+                    key, key, key, "article", "default", limit=8, reserve_microusd=600_000
+                )
+            except BudgetExceeded:
+                return False
+
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            self.assertEqual(sum(workers.map(claim, ["a", "b", "c", "d"])), 1)
+        state = State(self.root, min_free_mb=0, budget=BUDGET)
+        self.assertEqual(state.available_microusd(), 400_000)
+        self.assertEqual(state.health()["claims"], 1)
+
+    def test_monthly_ledger_survives_cleanup_and_resets_at_utc_boundary(self):
+        state = State(self.root, min_free_mb=0, budget=BUDGET, retention_days=1)
+        with patch("pam_agent.state.time.time", return_value=0):
+            with self.assertRaises(BudgetExceeded):
+                state.claim("retry", *FIELDS, daily_limit=1, reserve_microusd=1_000_001)
+            self.assertTrue(
+                state.claim("retry", *FIELDS, daily_limit=1, reserve_microusd=1_000_000)
+            )
+            state.settle("retry", 123)
+            with self.assertRaises(StateError):
+                state.settle("retry", 0)
+            state.finish("retry", "review")
+            self.assertTrue(state.claim("lost", *FIELDS, reserve_microusd=999_877))
+            state.finish("lost", "failed")
+            self.assertTrue(state.claim("local", "sample", "writer", "publish", "local"))
+            state.finish("local", "succeeded")
+        with patch("pam_agent.state.time.time", return_value=31 * 86400 - 1):
+            status = state.maintain()
+            self.assertEqual(status["history_removed"], 3)
+            balance = status["budget"]
+            self.assertEqual(balance["spent_microusd"], 123)
+            self.assertEqual(balance["reserved_microusd"], 999_877)
+            self.assertEqual(balance["available_microusd"], 0)
+            self.assertEqual(balance["buffer_usd"], 2)
+        with patch("pam_agent.state.time.time", return_value=31 * 86400):
+            self.assertEqual(state.available_microusd(), 1_000_000)
+            state.settle("lost", 10)
+            self.assertEqual(state.available_microusd(), 1_000_000)
+
     def test_storage_limits_fail_closed(self):
         with self.assertRaises(StateError):
             State(self.root, min_free_mb=10**12).claim("one", *FIELDS)
@@ -99,6 +151,16 @@ class StateTests(unittest.TestCase):
         self.state.finish("one", "blocked")
         with patch("pam_agent.state._MAX_CLAIMS", 1), self.assertRaises(StateError):
             self.state.claim("two", *FIELDS)
+
+    def test_overrun_is_recorded_even_when_settlement_raises(self):
+        state = State(self.root, min_free_mb=0, budget=BUDGET)
+        with self.assertRaises(StateError):
+            state.claim("ticket", *FIELDS)
+        self.assertTrue(state.claim("ticket", *FIELDS, reserve_microusd=12))
+        with self.assertRaises(StateError):
+            state.settle("ticket", 13)
+        self.assertFalse(state.health()["ok"])
+        self.assertEqual(state.available_microusd(), 999_987)
 
     def test_stale_job_with_dead_worker_is_held(self):
         self.state.claim("ticket", *FIELDS)

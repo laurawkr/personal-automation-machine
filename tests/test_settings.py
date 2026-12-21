@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import httpx
+import yaml
 
 from pam_agent.api import create_app
 from pam_agent.config import Settings
@@ -65,6 +66,24 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(revision, saved.json()["revision"])
         self.assertEqual(current.resolve("editor", "article"), "general")
         self.assertEqual(current.resolve("editor", "market-research"), "writing")
+
+    async def test_only_the_admin_can_read_the_budget(self):
+        data = yaml.safe_load(self.path.read_bytes())
+        for binding in data["models"].values():
+            binding["model"] = "test-model"
+        data["budget"] = {
+            "monthly_usd": 25,
+            "pipeline_usd": 20,
+            "rates": {
+                "test-model": {"input_cents_per_million": 40, "output_cents_per_million": 150}
+            },
+        }
+        self.path.write_text(yaml.safe_dump(data))
+        status = await self.client.get("/api/status", headers=self.admin)
+        self.assertEqual(status.json()["health"]["budget"]["available_microusd"], 20_000_000)
+        maintenance = await self.client.post("/api/maintain", headers=self.scheduler, json={})
+        self.assertEqual(maintenance.status_code, 200)
+        self.assertNotIn("budget", maintenance.json())
 
     async def test_invalid_or_privileged_edits_leave_configuration_unchanged(self):
         draft = (await self.client.get("/api/config", headers=self.admin)).json()

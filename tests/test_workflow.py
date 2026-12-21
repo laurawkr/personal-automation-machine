@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 import httpx
 import yaml
 
-from pam_agent.config import Settings
+from pam_agent.config import Config, Settings
 from pam_agent.controller import Controller
 from pam_agent.delivery import delivery
 from pam_agent.jira import Comment, Issue, JiraClient, JiraError
@@ -36,7 +36,6 @@ class WorkflowTests(unittest.TestCase):
                 os.environ,
                 clear=True,
                 PAM_OPENAI_KEY="test-provider-a",
-                PAM_ANTHROPIC_KEY="test-provider-b",
                 PAM_GITHUB_READ_SITE="test-reader",
                 PAM_GITHUB_WRITE_SITE="test-publisher",
             )
@@ -74,9 +73,82 @@ class WorkflowTests(unittest.TestCase):
         history = self.jira.comments.return_value
         history.append(Comment(str(len(history) + 1), "example-human", text, "example-human"))
 
+    def metered(self):
+        data = yaml.safe_load(self.settings.path.read_bytes())
+        data["budget"] = {
+            "monthly_usd": 12,
+            "pipeline_usd": 1,
+            "other_usd": 9,
+            "rates": {
+                m["model"]: {"input_cents_per_million": 601, "output_cents_per_million": 900}
+                for m in data["models"].values()
+            },
+        }
+        self.settings.path.write_text(yaml.safe_dump(data))
+        self.controller = Controller(self.settings, self.http)
+        return self.enterContext(patch("pam_agent.controller.count_input", return_value=21))
+
+    def test_budget_requires_priced_models_and_is_protected_from_dashboard_edits(self):
+        self.metered()
+        config, revision = self.settings.read()
+        config.budget.pipeline_usd = 2
+        with self.assertRaises(ValueError):
+            self.settings.update(config, revision, save=True)
+        config.budget.pipeline_usd = 4
+        with self.assertRaisesRegex(ValueError, "Combined allocations"):
+            Config.model_validate(config.model_dump())
+        config.budget.pipeline_usd = 1
+        config.models["general"].model = "unpriced"
+        with self.assertRaisesRegex(ValueError, "OpenAI rate"):
+            Config.model_validate(config.model_dump())
+
+    def test_approved_generation_reserves_maximum_then_charges_reported_usage(self):
+        count = self.metered()
+        work = self.request("editor", "market-research")
+        state = self.controller.state
+        count.assert_not_called()
+        self.approve(work.command)
+
+        def generate(*args, **kwargs):
+            self.assertEqual(
+                state.available_microusd(), 1_000_000 - 127 - work.model.max_tokens * 9
+            )
+            self.assertEqual(kwargs["content"], count.call_args.kwargs["content"])
+            kwargs["on_usage"](21, 7)
+            return "No trend established."
+
+        self.generate.side_effect = generate
+        self.assertEqual(self.controller.process(self.jira, work), "dispatched")
+        self.assertEqual(state.available_microusd(), 1_000_000 - 190)
+        self.assertEqual(self.controller.process(self.jira, work), "skipped")
+        count.assert_called_once()
+
+    def test_unaffordable_work_is_deferred_and_timeout_keeps_full_hold(self):
+        count = self.metered()
+        work = self.request("editor", "article")
+        self.approve(work.command)
+        state = self.controller.state
+        count.return_value = 272_001
+        with self.assertRaises(Held):
+            self.controller.process(self.jira, work)
+        count.return_value = 180_000
+        self.assertEqual(self.controller.process(self.jira, work), "deferred")
+        self.assertFalse(state.completed(work.key))
+        self.generate.assert_not_called()
+        count.return_value = 21
+        self.generate.side_effect = TimeoutError()
+        with self.assertRaises(TimeoutError):
+            self.controller.process(self.jira, work)
+        restarted = Controller(self.settings, self.http)
+        self.assertEqual(
+            restarted.state.available_microusd(), 1_000_000 - 127 - work.model.max_tokens * 9
+        )
+        self.assertEqual(restarted.process(self.jira, work), "skipped")
+        self.generate.assert_called_once()
+
     def test_same_editor_uses_independent_article_and_research_models(self):
         for job, model, provider, key in [
-            ("article", "fixture-writing", "anthropic", "DEMO-1"),
+            ("article", "fixture-writing", "openai", "DEMO-1"),
             ("market-research", "fixture-general", "openai", "DEMO-2"),
         ]:
             with self.subTest(job=job):
