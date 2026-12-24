@@ -1,0 +1,97 @@
+version: 1
+runtime:
+  state_dir: ./state
+  dispatch: false
+  retention_days: 14
+  min_free_mb: 512
+  max_concurrent: 1
+  max_items: 5
+default_model: general
+models:
+  general:
+    provider: openai
+    model: replace-general-model
+    token_env: PAM_OPENAI_KEY
+    max_tokens: 2048
+  writing:
+    provider: openai
+    model: replace-writing-model
+    token_env: PAM_OPENAI_KEY
+    max_tokens: 4096
+  engineering:
+    provider: openai
+    model: replace-engineering-model
+    token_env: PAM_OPENAI_KEY
+    max_tokens: 8192
+agents:
+  planner:
+    name: Product manager
+    account_id: example-planner
+    token_env: PAM_JIRA_PLANNER
+    instructions: Break down requests into independently verifiable tasks. Escalate ambiguous scope.
+    jobs:
+      plan:
+        kind: plan
+        instructions: Identify the smallest useful change, dependencies and acceptance criteria.
+  engineer:
+    name: Software engineer
+    account_id: example-engineer
+    token_env: PAM_JIRA_ENGINEER
+    model: engineering
+    instructions: Preserve public interfaces. Prefer focused, readable changes.
+    jobs:
+      implement:
+        kind: code
+        instructions: Apply the requested change to the supplied source. Follow existing conventions.
+  reviewer:
+    name: Quality engineer
+    account_id: example-reviewer
+    token_env: PAM_JIRA_REVIEWER
+    instructions: Review independently. Prioritize concrete failures and reproducible evidence.
+    jobs:
+      inspect:
+        kind: review
+        instructions: Check edge cases and propose specific regression checks.
+        model: engineering
+  analyst:
+    name: Data engineer
+    account_id: example-analyst
+    token_env: PAM_JIRA_ANALYST
+    instructions: Trace data lineage and distinguish missing data from zero values.
+    jobs:
+      audit:
+        kind: review
+        instructions: Inspect the supplied transformation code for data quality risks.
+  editor:
+    name: Editor
+    account_id: example-editor
+    token_env: PAM_JIRA_EDITOR
+    model: general
+    daily_limit: 8
+    instructions: Write for curious readers. Attribute facts and flag any missing evidence.
+    jobs:
+      article:
+        kind: article
+        model: writing
+        instructions: Draft a headline, lede and article from the supplied material. Include source links.
+      market-research:
+        kind: research
+        model: general
+        instructions: Compare audience and market evidence. Separate observations from hypotheses.
+projects:
+  example:
+    name: Example publication
+    cloud_id: "00000000-0000-0000-0000-000000000000"
+    space: DEMO
+    reviewer_id: example-human
+    status: Ready
+    task_type_id: "10001"
+    agents: [planner, engineer, reviewer, analyst, editor]
+    repositories:
+      site:
+        slug: example/publication
+        base: main
+        paths: ["src/"]
+        files: [src/index.ts]
+        token_env: PAM_GITHUB_READ_SITE
+        publisher_env: PAM_GITHUB_WRITE_SITE

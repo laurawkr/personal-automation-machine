@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Agent settings · PAM</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body>
+  <header>
+    <div class="wrap bar">
+      <div class="brand">
+        <svg width="32" height="32" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+          <rect width="32" height="32" rx="9" fill="currentColor"/>
+          <path d="M10 23V9h8a5 5 0 0 1 0 10h-8" stroke="white" stroke-width="2.4"/>
+          <circle cx="10" cy="23" r="2.5" fill="#93e2c2"/>
+          <circle cx="18" cy="19" r="2.5" fill="#93e2c2"/>
+        </svg>
+        PAM <span>Personal Automation Machine</span>
+      </div>
+      <div id="session" class="row" hidden>
+        <span id="summary"></span>
+        <button id="lock" type="button">Lock</button>
+      </div>
+    </div>
+    <nav class="wrap" aria-label="Settings" hidden>
+      <button type="button" data-page="agents">Agents</button>
+      <button type="button" data-page="models">Models</button>
+      <button type="button" data-page="projects">Projects</button>
+      <button type="button" data-page="system">System</button>
+      <button type="button" data-page="configuration">Configuration</button>
+    </nav>
+  </header>
+
+  <main class="wrap">
+    <form id="login" class="card" autocomplete="off">
+      <h1>Agent settings</h1>
+      <p>Enter your PAM admin token to manage agents and review system health.</p>
+      <label>Admin token
+        <input id="token" type="password" required autocomplete="off" autocapitalize="none" spellcheck="false">
+      </label>
+      <p id="auth-error" role="alert"></p>
+      <button class="primary">Unlock settings</button>
+    </form>
+    <div id="settings" hidden>
+      <div class="bar heading">
+        <h1 id="title"></h1>
+        <button id="refresh" type="button" hidden>Refresh status</button>
+      </div>
+      <div id="panel"></div>
+    </div>
+  </main>
+
+  <footer hidden>
+    <div class="wrap bar">
+      <span id="notice" role="status"></span>
+      <div class="row">
+        <button id="discard" type="button">Discard</button>
+        <button id="validate" type="button">Validate</button>
+        <button id="review" class="primary" type="button">Review changes</button>
+      </div>
+    </div>
+  </footer>
+  <dialog aria-labelledby="review-title">
+    <h2 id="review-title">Review changes</h2>
+    <div id="changes"></div>
+    <p id="save-error" role="alert"></p>
+    <div class="row">
+      <button id="back" type="button">Back</button>
+      <button id="save" class="primary" type="button">Save settings</button>
+    </div>
+  </dialog>
+</body>
+</html>
