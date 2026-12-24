@@ -151,3 +151,5 @@ ins { background: var(--tint); text-decoration: none; }
   h1 { font-size: 24px; }
   #summary, footer button { font-size: 13px; }
 }
+
+textarea.configuration { min-height: 65vh; font-family: ui-monospace, monospace; font-size: 13px; }

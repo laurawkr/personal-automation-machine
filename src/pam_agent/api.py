@@ -121,7 +121,11 @@ def create_app(settings: Settings) -> FastAPI:
             return JSONResponse({"detail": "Poll in progress"}, 409)
         try:
             with httpx.Client(trust_env=False) as http:
-                return Controller(settings, http).tick()
+                from .coordination import tick as coordinate
+
+                controller = Controller(settings, http)
+                coordinate(controller)
+                return controller.tick()
         finally:
             ticking.release()
 

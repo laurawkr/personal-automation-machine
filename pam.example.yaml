@@ -63,7 +63,7 @@ agents:
         kind: review
         instructions: Inspect the supplied transformation code for data quality risks.
   editor:
-    name: Kelly
+    name: Editor
     account_id: example-editor
     token_env: PAM_JIRA_EDITOR
     model: general

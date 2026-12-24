@@ -3,7 +3,7 @@ import unittest
 
 import httpx
 
-from pam_agent.source import SourceError, read_snapshot
+from pam_agent.source import SourceError, read_snapshot, source_files
 
 COMMIT, TREE, BLOB = (c * 40 for c in "abc")
 PATH = "src/header.ts"
@@ -58,6 +58,7 @@ class SourceTests(unittest.TestCase):
             base="main",
             files=paths,
             allowed_paths=("src/",),
+            max_source_bytes=128 * 1024,
         )
 
     def test_resolves_once_and_reads_only_requested_blobs(self):
@@ -66,13 +67,12 @@ class SourceTests(unittest.TestCase):
 
     def test_refuses_unsafe_selections_before_network_access(self):
         for selection in [
-            (),
             (PATH, PATH),
             ("src/../config.py",),
             ("src/.env.json",),
             ("outside/index.ts",),
             ("src/file.zip",),
-            tuple(f"src/{i}.js" for i in range(11)),
+            tuple(f"src/{i}.js" for i in range(1001)),
         ]:
             with self.subTest(selection=selection), self.assertRaises(SourceError):
                 self.fetch(*selection)
@@ -111,3 +111,26 @@ class SourceTests(unittest.TestCase):
         self.routes[f"blobs/{BLOB}"]["sha"] = "e" * 40
         with self.assertRaises(SourceError):
             self.fetch(PATH)
+
+    def test_empty_selection_discovers_only_allowed_source(self):
+        revision, files = self.fetch()
+        self.assertEqual(revision, COMMIT)
+        self.assertEqual(list(files), [PATH])
+
+    def test_planner_gets_allowed_file_names_without_reading_blobs(self):
+        self.tree["tree"].extend(
+            [
+                {"path": "src/id_rsa.ts", "type": "blob", "mode": "100644"},
+                {"path": "src/link.ts", "type": "blob", "mode": "120000"},
+                {"path": "src/image.png", "type": "blob", "mode": "100644"},
+            ]
+        )
+        result = source_files(
+            self.client,
+            token="test-credential",
+            repo="example/site",
+            base="main",
+            allowed_paths=("src/",),
+        )
+        self.assertEqual(result, [PATH])
+        self.assertNotIn(f"blobs/{BLOB}", self.calls)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import json
 import os
 import shutil
 import sqlite3
@@ -19,7 +20,7 @@ _STALE = 6 * 3600
 _MAX_CLAIMS = 250_000
 _MAX_HISTORY = 2_000
 _APPLICATION_ID = int.from_bytes(b"PAM1", "big")
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 _MISSING = "Missing PAM journal. Restore existing state or run pam init for a new installation."
 _LEDGER = """
     CREATE TABLE charges (
@@ -114,9 +115,17 @@ class State:
                     raise StateError("Missing legacy ledger. Reconcile spending before upgrading.")
                 db.execute(_LEDGER)
             db.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
-        elif version == 0:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS records (key TEXT PRIMARY KEY, payload TEXT NOT NULL)"
+            )
+        elif version == 1 and initialize:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS records (key TEXT PRIMARY KEY, payload TEXT NOT NULL)"
+            )
+            db.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
+        elif version in (0, 1):
             raise StateError("Run pam init to upgrade the existing journal.")
-        elif version != _SCHEMA_VERSION or "charges" not in tables:
+        elif version != _SCHEMA_VERSION or not {"charges", "records"} <= tables:
             raise StateError("Incompatible or incomplete PAM journal. Verify the database.")
 
     def _create(self) -> None:
@@ -129,6 +138,7 @@ class State:
                 PRAGMA application_id={_APPLICATION_ID};
                 PRAGMA user_version={_SCHEMA_VERSION};
                 {_LEDGER};
+                CREATE TABLE records (key TEXT PRIMARY KEY, payload TEXT NOT NULL);
                 CREATE TABLE claims (digest BLOB PRIMARY KEY) WITHOUT ROWID;
                 CREATE TABLE usage (
                     day INTEGER, agent TEXT, calls INTEGER, PRIMARY KEY (day, agent)
@@ -265,6 +275,7 @@ class State:
         limit: int = 1,
         daily_limit: int = 20,
         reserve_microusd: int | None = None,
+        subscription: bool = False,
     ) -> bool:
         fields = (key, project, agent, job, model)
         if (
@@ -295,7 +306,7 @@ class State:
                 )
                 if not counted.rowcount:
                     return False
-                if self.budget:
+                if self.budget and not subscription:
                     if type(reserve_microusd) is not int or reserve_microusd <= 0:
                         raise StateError("Generation requires a cost reservation.")
                     month = _month(now)
@@ -337,6 +348,26 @@ class State:
         with self._db() as db:
             row = db.execute("SELECT payload FROM proposals WHERE key=?", (key,)).fetchone()
             return row[0] if row else None
+
+    def get_record(self, key: str) -> dict | None:
+        with self._db() as db:
+            row = db.execute("SELECT payload FROM records WHERE key=?", (key,)).fetchone()
+            return json.loads(row[0]) if row else None
+
+    def set_record(self, key: str, value: dict) -> None:
+        payload = json.dumps(value, ensure_ascii=False, sort_keys=True)
+        if len(key) > 160 or len(payload.encode()) > _PROPOSAL_BYTES:
+            raise StateError("Record exceeds limits")
+        with self._db(write=True) as db:
+            total = db.execute("SELECT coalesce(sum(length(payload)), 0) FROM records").fetchone()[
+                0
+            ]
+            if total + len(payload.encode()) > _TOTAL_PROPOSAL_BYTES:
+                raise StateError("Record capacity exceeded")
+            db.execute(
+                "INSERT INTO records VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload",
+                (key, payload),
+            )
 
     def finish(self, key: str, status: str, *, detail: str = "") -> None:
         if status not in _TERMINAL or len(detail) > 512 or not detail.isprintable():

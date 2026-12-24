@@ -5,6 +5,7 @@ const picked = {};
 let page = 'agents';
 let token, original, config, revision, status;
 let conflicted = false;
+let editorError = false;
 
 function el(tag, className = '', ...children) {
   const node = document.createElement(tag);
@@ -50,25 +51,120 @@ async function api(path, body) {
 }
 
 function differences(before = original, after = config, path = []) {
-  if (before === after) return [];
-  if (before && typeof before === 'object' && !Array.isArray(before)) {
-    return entries(before).flatMap(([key, value]) => differences(value, after[key], [...path, key]));
+  if (JSON.stringify(before) === JSON.stringify(after)) return [];
+  const objects = value => value && typeof value === 'object' && !Array.isArray(value);
+  if (objects(before) && objects(after)) {
+    return [...new Set([...Object.keys(before), ...Object.keys(after)])].flatMap(key =>
+      differences(before[key], after[key], [...path, key]));
   }
-  if (Array.isArray(before)) return [];
   return [{ path: path.join(' / '), before, after }];
+}
+
+function button(caption, action) {
+  const node = el('button', '', caption);
+  node.type = 'button';
+  node.onclick = action;
+  return node;
+}
+
+function booleanField(label, object, key) {
+  const input = el('input');
+  input.type = 'checkbox';
+  input.checked = object[key];
+  input.onchange = () => { object[key] = input.checked; updateActions(); };
+  return el('label', 'switch', input, label);
+}
+
+function jsonField(label, object, key, fallback) {
+  const input = el('textarea');
+  input.value = JSON.stringify(object[key] ?? fallback, null, 2);
+  input.spellcheck = false;
+  const feedback = el('small');
+  input.oninput = () => {
+    try {
+      object[key] = JSON.parse(input.value);
+      input.setCustomValidity('');
+      feedback.textContent = '';
+    } catch {
+      input.setCustomValidity('Enter valid JSON');
+      feedback.textContent = 'Enter valid JSON before saving.';
+    }
+    editorError = !!document.querySelector('#panel :invalid');
+    updateActions();
+  };
+  return el('label', '', label, input, feedback);
+}
+
+function addAgent() {
+  const id = prompt('Agent identifier, for example support');
+  if (id === null) return;
+  if (!/^[a-z][a-z0-9_-]{0,47}$/.test(id) || Object.hasOwn(config.agents, id)) {
+    updateActions('Choose a unique lowercase identifier.', true); return;
+  }
+  config.agents[id] = {
+    name: title(id), account_id: 'configure-' + id,
+    token_env: 'PAM_JIRA_' + id.toUpperCase().replace(/-/g, '_'),
+    instructions: 'Help with the assigned request using the supplied evidence.',
+    enabled: false, model: null, daily_limit: 10, permissions: [], confluence_token_env: null,
+    jobs: { research: { kind: 'research', instructions: 'Summarize findings and identify missing evidence.', enabled: true, model: null } },
+  };
+  picked.agents = id;
+  render(); updateActions('Configure the Jira identity, then add this agent to a project.');
+}
+
+function addProject() {
+  const id = prompt('Project identifier, for example support');
+  if (id === null) return;
+  if (!/^[a-z][a-z0-9_-]{0,47}$/.test(id) || Object.hasOwn(config.projects, id)) {
+    updateActions('Choose a unique lowercase identifier.', true); return;
+  }
+  config.projects[id] = {
+    name: title(id), cloud_id: '', space: '', reviewer_id: '', agents: [],
+    status: 'To Do', done_status: 'Done', task_type_id: '', repositories: {},
+    approval_mode: 'task', planner_agent: null, require_sprint: false, sprint_field: null,
+    blocked_status: 'Blocked', escalation_hours: 24, opt_in_label: '', meeting: null,
+  };
+  picked.projects = id;
+  render(); updateActions('Enter the Jira connection and select the agents for this project.');
+}
+
+function roster(project) {
+  const list = el('div', 'stack');
+  for (const [id, agent] of entries(config.agents)) {
+    const input = el('input');
+    input.type = 'checkbox';
+    input.checked = project.agents.includes(id);
+    input.onchange = () => {
+      project.agents = input.checked ? [...project.agents, id] : project.agents.filter(key => key !== id);
+      updateActions();
+    };
+    list.append(el('label', 'switch', input, agent.name + ' (' + id + ')'));
+  }
+  return list;
+}
+
+function removeAgent(id) {
+  if (!confirm('Remove this agent from the configuration and all project rosters?')) return;
+  delete config.agents[id];
+  for (const project of Object.values(config.projects)) {
+    project.agents = project.agents.filter(agent => agent !== id);
+    if (project.planner_agent === id) project.planner_agent = null;
+    if (project.meeting?.agent === id) project.meeting = null;
+  }
+  render(); updateActions();
 }
 
 function updateActions(message, error = false) {
   const n = differences().length;
   $('#discard').disabled = !n && !conflicted;
   $('#discard').textContent = conflicted ? 'Reload latest' : 'Discard';
-  $('#review').disabled = !n || conflicted;
-  $('#validate').disabled = conflicted;
+  $('#review').disabled = !n || conflicted || editorError;
+  $('#validate').disabled = conflicted || editorError;
   $('#notice').className = error ? 'error' : '';
-  $('#notice').textContent = message || (n ? n + ' unsaved ' + (n === 1 ? 'change' : 'changes') : 'No unsaved changes');
+  $('#notice').textContent = message || (editorError ? 'Correct invalid fields before saving.' : n ? n + ' unsaved ' + (n === 1 ? 'change' : 'changes') : 'No unsaved changes');
 }
 
-function field(label, object, key, { choices, multiline, changed, numeric } = {}) {
+function field(label, object, key, { choices, multiline, changed, numeric, nullable } = {}) {
   const input = el(choices ? 'select' : multiline ? 'textarea' : 'input');
   if (choices) {
     for (const [value, caption] of choices) input.add(new Option(caption, value));
@@ -84,7 +180,7 @@ function field(label, object, key, { choices, multiline, changed, numeric } = {}
   input.value = object[key] ?? '';
   input.addEventListener('input', () => {
     object[key] = numeric ? (input.value === '' ? null : Number(input.value)) :
-      choices ? input.value || null : input.value;
+      choices || nullable ? input.value || null : input.value;
     changed?.();
     updateActions();
   });
@@ -135,12 +231,12 @@ function agentView(id, agent) {
       control.append(resolved);
       control.querySelector('select').setAttribute('aria-label', title(key) + ' model');
       const more = el('details', '', el('summary', '', 'Job instructions'),
-        text('Capability · ' + job.kind),
+        field('Capability', job, 'kind', { choices: ['article', 'research', 'plan', 'code', 'review', 'docs'].map(kind => [kind, kind]) }),
         field('Additional instructions', job, 'instructions', { multiline: true }));
       more.open = open[routes.childElementCount] || false;
       const group = el('div', 'job',
         el('div', '', el('h3', '', title(key)), el('code', '', 'pam-job-' + key)),
-        control, toggle(title(key), job), more);
+        control, toggle(title(key), job), more, button('Remove job', () => { delete agent.jobs[key]; renderJobs(); updateActions(); }));
       routes.append(group);
     }
   }
@@ -164,10 +260,23 @@ function agentView(id, agent) {
           },
         }), profileModel),
       field('Role instructions', agent, 'instructions', { multiline: true })),
-    section('Job routing', text('Use the label under each job name to route a Jira ticket.'), routes),
-    section('Jira identity', facts({
-      'Account ID': agent.account_id, 'Token variable': agent.token_env, 'Daily run limit': agent.daily_limit,
-    })));
+    section('Job routing', text('Use the label under each job name to route a Jira ticket.'), routes,
+      button('Add job', () => {
+        const key = prompt('Job identifier, for example research');
+        if (key === null) return;
+        if (!/^[a-z][a-z0-9_-]{0,47}$/.test(key) || Object.hasOwn(agent.jobs, key)) {
+          updateActions('Choose a unique lowercase job identifier.', true); return;
+        }
+        agent.jobs[key] = { kind: 'research', instructions: 'Complete the assigned request using the supplied evidence.', enabled: true, model: null };
+        renderJobs(); updateActions();
+      })),
+    section('Identity and capabilities',
+      field('Jira account ID', agent, 'account_id'),
+      field('Jira credential reference', agent, 'token_env'),
+      field('Daily run limit', agent, 'daily_limit', { numeric: [1, 200] }),
+      jsonField('Permissions', agent, 'permissions', []),
+      text('Credentials are stored separately. Use github.publish only for agents authorized to publish branches and pull requests.'),
+      button('Remove agent', () => removeAgent(id))));
 }
 
 function modelView(alias, binding) {
@@ -181,13 +290,26 @@ function modelView(alias, binding) {
   }
   return el('div', 'stack',
     section(alias, text('Changing the model ID applies to all jobs using this alias.'),
-      field('Provider model ID', binding, 'model', {
-        choices: config.budget ? Object.keys(config.budget.rates).map(id => [id, id]) : undefined,
+      field('Provider', binding, 'provider', {
+        choices: [['openai', 'OpenAI API'], ['anthropic', 'Anthropic API'], ['codex', 'Codex signed-in account']],
+        changed: () => {
+          if (binding.provider === 'codex') binding.token_env = null;
+          else {
+            binding.codex_home = null;
+            if (!binding.token_env?.startsWith('PAM_' + binding.provider.toUpperCase() + '_')) {
+              binding.token_env = 'PAM_' + binding.provider.toUpperCase() + '_KEY';
+            }
+          }
+          render();
+        },
       }),
-      facts({
-        Provider: binding.provider, 'Token variable': binding.token_env,
-        'Output token limit': binding.max_tokens, 'System default': alias === config.default_model ? 'Yes' : 'No',
-      })),
+      field('Provider model ID', binding, 'model'),
+      field('Output token limit', binding, 'max_tokens', { numeric: [64, 65536] }),
+      binding.provider === 'codex'
+        ? field('Codex account directory (optional)', binding, 'codex_home', { nullable: true })
+        : field('API credential reference', binding, 'token_env'),
+      text(binding.provider === 'codex' ? 'Uses the configured Codex sign-in. No API fallback.' : 'Configure this model’s price in the budget before enabling metered generation.'),
+      facts({ 'System default': alias === config.default_model ? 'Yes' : 'No' })),
     section('Assigned jobs', profiles.length ? el('ul', '', ...profiles) : text('No jobs use this alias.')));
 }
 
@@ -200,12 +322,23 @@ function projectView(id, project) {
       'PR token variable': repo.publisher_env,
     })));
   return el('div', 'stack',
-    section(project.name || id, text('Edit routing and permissions in the private configuration file.'),
+    section(project.name || id, text('Edit all project integrations and schedules on the Configuration tab.'),
       facts({
         'Jira space': project.space, 'Cloud ID': project.cloud_id, 'Reviewer ID': project.reviewer_id,
         'Intake status': project.status, 'Task type ID': project.task_type_id,
-        Agents: project.agents.map(key => config.agents[key].name || key).join(', '),
-      })), ...cards);
+        Agents: project.agents.map(key => config.agents[key]?.name || key).join(', '),
+      }),
+      field('Project name', project, 'name'),
+      field('Jira cloud ID', project, 'cloud_id'),
+      field('Jira space', project, 'space'),
+      field('Human reviewer account ID', project, 'reviewer_id'),
+      field('Task issue type ID', project, 'task_type_id'),
+      field('Intake status', project, 'status'),
+      field('Completed status', project, 'done_status'),
+      field('Approval policy', project, 'approval_mode', { choices: [['task', 'Approve each task'], ['plan', 'Approve the plan once']] }),
+      el('h3', '', 'Project agents'), roster(project),
+      jsonField('Meeting settings', project, 'meeting', null),
+      button('Remove project', () => { if (confirm('Remove this project from PAM?')) { delete config.projects[id]; render(); updateActions(); } })), ...cards);
 }
 
 function budgetView(budget) {
@@ -252,11 +385,38 @@ function systemView() {
     section('Runtime limits', facts({
       Dispatch: config.runtime.dispatch ? 'Enabled' : 'Disabled', 'State directory': config.runtime.state_dir,
       'Items per poll': config.runtime.max_items,
-    }), el('div', 'grid limits',
+    }), booleanField('Enable dispatch', config.runtime, 'dispatch'), el('div', 'grid limits',
       field('Retention (days)', config.runtime, 'retention_days', { numeric: [1, 90] }),
       field('Minimum free disk (MB)', config.runtime, 'min_free_mb', { numeric: [128, 10000000] }),
       field('Concurrent runs', config.runtime, 'max_concurrent', { numeric: [1, 8] }))),
     section('Recent runs', activity.length ? el('ol', '', ...activity) : text('No recent runs to display.')));
+}
+
+function configurationView() {
+  const input = el('textarea', 'configuration');
+  input.value = JSON.stringify(config, null, 2);
+  input.spellcheck = false;
+  input.setAttribute('aria-label', 'Complete PAM configuration as JSON');
+  input.oninput = () => {
+    try {
+      const value = JSON.parse(input.value);
+      if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error();
+      for (const key of ['agents', 'projects', 'models', 'runtime']) {
+        if (!value[key] || typeof value[key] !== 'object' || Array.isArray(value[key])) throw Error();
+      }
+      config = value;
+      editorError = false;
+      input.setCustomValidity('');
+      updateActions();
+    } catch {
+      editorError = true;
+      input.setCustomValidity('Enter a configuration object with agents, projects, models and runtime.');
+      updateActions('Enter valid configuration JSON before saving.', true);
+    }
+  };
+  return section('Complete configuration',
+    text('Add or edit agents, jobs, projects, models, schedules, budgets and repository settings. Credential values stay in the private credential store. Enter only their reference names here.'),
+    text('Validate checks relationships and supported capabilities. Review changes shows additions and removals before saving.'), input);
 }
 
 function render() {
@@ -266,6 +426,7 @@ function render() {
     button.setAttribute('aria-current', button.dataset.page === page ? 'page' : 'false');
   }
   const panel = $('#panel');
+  if (page === 'configuration') { panel.replaceChildren(configurationView()); return; }
   if (page === 'system') {
     panel.replaceChildren(systemView());
     return;
@@ -274,7 +435,7 @@ function render() {
   const view = { agents: agentView, models: modelView, projects: projectView }[page];
   const id = Object.hasOwn(items, picked[page]) ? picked[page] : Object.keys(items)[0];
   if (!id) {
-    panel.replaceChildren(text('No ' + page + ' configured.'));
+    panel.replaceChildren(text('No ' + page + ' configured.'), button('Open configuration', () => { page = 'configuration'; render(); }));
     return;
   }
   const list = el('aside', 'card ' + page);
@@ -286,6 +447,9 @@ function render() {
     $('aside select').focus();
   };
   list.append(picker);
+  if (page === 'agents') list.append(button('Add agent', addAgent));
+  else if (page === 'projects') list.append(button('Add project', addProject));
+  else list.append(button('Add ' + page.slice(0, -1), () => { page = 'configuration'; render(); }));
   for (const [key, item] of entries(items)) {
     const name = item.name ? item.name + ' (' + key + ')' : key;
     picker.add(new Option(name, key, false, key === id));
@@ -307,6 +471,7 @@ function load(data) {
   config = structuredClone(original);
   revision = data.revision;
   conflicted = false;
+  editorError = false;
   render();
   updateActions();
 }
@@ -342,7 +507,16 @@ $('#login').onsubmit = async event => {
 };
 
 for (const button of document.querySelectorAll('nav button')) {
-  button.onclick = () => { page = button.dataset.page; render(); };
+  button.onclick = async () => {
+    if (editorError) { updateActions('Correct invalid fields before changing tabs.', true); return; }
+    if (page === 'configuration') {
+      try { config = (await api('validate', { config, revision })).config; }
+      catch (error) { updateActions(error.message, true); return; }
+    }
+    page = button.dataset.page;
+    render();
+    updateActions();
+  };
 }
 
 $('#refresh').onclick = refreshStatus;
@@ -373,11 +547,11 @@ $('#validate').onclick = async () => {
   } catch (error) {
     updateActions(error.message, true);
   } finally {
-    $('#validate').disabled = conflicted;
+    $('#validate').disabled = conflicted || editorError;
   }
 };
 
-const display = value => value === null ? 'Inherit' : value === '' ? '(empty)' : String(value);
+const display = value => value === undefined ? '(absent)' : value === null ? 'Inherit' : typeof value === 'object' ? JSON.stringify(value, null, 2) : value === '' ? '(empty)' : String(value);
 $('#review').onclick = () => {
   $('#save-error').textContent = '';
   const changes = differences().map(({ path, before, after }) => el('div', 'change',

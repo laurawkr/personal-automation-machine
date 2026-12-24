@@ -1,6 +1,9 @@
 import json
+import os
+import subprocess
 import unittest
-from unittest.mock import Mock
+from pathlib import Path
+from unittest.mock import Mock, patch
 
 import httpx
 
@@ -225,3 +228,82 @@ class ModelTests(unittest.TestCase):
                 response = httpx.Response(200, json={"service_tier": tier, "usage": counts})
                 self.run_model(response, on_usage=record)
         record.assert_not_called()
+
+    def test_codex_uses_isolated_cli_and_never_inherits_integration_keys(self):
+        captured = {}
+
+        def start(command, **kwargs):
+            captured.update(command=command, **kwargs)
+            process = Mock(returncode=0)
+
+            def communicate(prompt, timeout):
+                captured.update(prompt=prompt, timeout=timeout)
+                Path(command[command.index("-o") + 1]).write_text("Subscription answer")
+
+            process.communicate.side_effect = communicate
+            return process
+
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "PAM_JIRA_TOKEN": "private-jira",
+                    "OPENAI_API_KEY": "private-api",
+                    "GH_TOKEN": "private-github",
+                    "BASH_ENV": "/unsafe/startup",
+                },
+            ),
+            patch("pam_agent.models.shutil.which", return_value="/opt/bin/codex"),
+            patch("pam_agent.models.subprocess.Popen", side_effect=start),
+        ):
+            result = self.run_model(None, "codex", token="", codex_home="/opt/pam/codex")
+        self.assertEqual(result, "Subscription answer")
+        self.assertFalse(self.requests)
+        self.assertEqual(set(captured["env"]) - {"PATH", "HOME", "LANG"}, {"CODEX_HOME"})
+        self.assertEqual(captured["env"]["CODEX_HOME"], "/opt/pam/codex")
+        self.assertTrue(captured["start_new_session"])
+        self.assertEqual(captured["timeout"], 300)
+        self.assertIn("Source material", captured["prompt"])
+        command = captured["command"]
+        self.assertEqual(command[-1], "-")
+        self.assertIn("--strict-config", command)
+        self.assertIn("--ignore-user-config", command)
+        self.assertIn("--ignore-rules", command)
+        self.assertIn('default_permissions="pam"', command)
+        self.assertIn(
+            'permissions.pam.filesystem={":minimal"="read",":workspace_roots"="read"}', command
+        )
+        self.assertIn("permissions.pam.network.enabled=false", command)
+        self.assertIn('forced_login_method="chatgpt"', command)
+        self.assertEqual(command[command.index("-C") + 1], captured["cwd"])
+        self.assertFalse(Path(captured["cwd"]).exists())
+
+    def test_codex_failure_or_obsolete_cli_has_no_api_fallback(self):
+        for result in (None, "/opt/bin/codex"):
+            with (
+                self.subTest(executable=result),
+                patch("pam_agent.models.shutil.which", return_value=result),
+                patch("pam_agent.models.subprocess.Popen", return_value=Mock(returncode=2)),
+                self.assertRaises(ModelError),
+            ):
+                self.run_model(None, "codex", token="")
+        self.assertFalse(self.requests)
+
+    def test_codex_timeout_stops_process_group_and_rejects_api_metering(self):
+        process = Mock(pid=88221)
+        process.communicate.side_effect = subprocess.TimeoutExpired("codex", 300)
+        with (
+            patch("pam_agent.models.shutil.which", return_value="/opt/bin/codex"),
+            patch("pam_agent.models.subprocess.Popen", return_value=process) as start,
+            patch("pam_agent.models.os.killpg") as kill,
+        ):
+            with self.assertRaisesRegex(ModelError, "five minute"):
+                self.run_model(None, "codex", token="")
+            kill.assert_called_once()
+            process.wait.assert_called_once()
+            start.reset_mock()
+            for overrides in ({"token": "private-key"}, {"token": "", "on_usage": Mock()}):
+                with self.assertRaises(ModelError):
+                    self.run_model(None, "codex", **overrides)
+            start.assert_not_called()
+        self.assertFalse(self.requests)

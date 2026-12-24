@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pam-agent"
-version = "0.1.0"
-description = "Jira-driven agents with per-task model routing and review-only delivery"
+version = "0.2.0"
+description = "Configurable Jira agents, project coordination and pull request delivery"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

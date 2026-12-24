@@ -1,67 +1,72 @@
-# Personal-Automation-Machine
-["Pam! Pam! Pam!"](https://www.youtube.com/watch?v=7AFPj9PZP8k) ~Michael Scott
+# Personal Automation Machine
 
-PAM is a GPT assistant. It’s set up to act as a Jira user, providing tailored assistance through Jira comments. You can run PAM on its own or schedule it with Airflow.
+PAM is a configurable Jira application for coordinating work across projects. Define agents, identities, jobs, models, permissions and schedules in private settings. The same package runs every installation. Agent names and project keys have no special meaning.
 
-## Built With
+The settings dashboard supports adding and removing agents, jobs and projects, editing instructions and models, choosing project rosters, and setting approval and meeting policies. Credentials are stored separately and never returned by the dashboard. The journal records execution, spending, approvals, PRs and meeting state across restarts.
 
-* [![Python][python-logo]][python-url]
-* [![Airflow][Airflow-logo]][Airflow-url]
+**Install or upgrade**
 
-<p align="right">(<a href="#personal-automation-machine">back to top</a>)</p>
+Use Python 3.12 or later. Build a distribution with `python -m pip wheel --no-deps --wheel-dir dist .`. Run `python install.py --wheel dist/pam_agent-0.2.0-py3-none-any.whl --root ~/PAM --connect`. An existing installation reuses its private Python, virtual environment, identities, credentials and SQLite journal. A fresh installation starts from `pam.example.yaml` and remains paused while you configure it.
 
-### Installation
+The installer has one migration path for the retired V3 pilot. It backs up the existing application environment and private data before changes, restores them if validation fails, and deletes legacy files only when their contents match the included manifest. Locally modified files are preserved. Old numbered installers are no longer runtime dependencies.
 
-1. Install the requirements from the project folder on Linux using Python 3.12 or newer.
+Use `~/PAM/pam` for commands. `connect` prompts privately for missing configured credentials and retains existing ones. `doctor` checks configured access without creating work. `admin-token` displays the dashboard login key in your terminal. `work` runs the worker and dashboard together. `service --start` installs one user systemd service and enables lingering so it survives logout. The dashboard listens on loopback port 8090. Use an SSH tunnel to access it from another computer.
 
-   ```sh
-   python3 -m venv .venv
-   . .venv/bin/activate
-   python -m pip install .
-   ```
+`enable --monthly-cap 145` enables dispatch with an explicitly selected API budget. `pause` stops new dispatch. The amount is an example and is stored in your configuration. The monthly ledger persists across restarts. Subscription-backed Codex work uses its subscription allowance and agent limits separately from API dollar accounting.
 
-2. Make a private copy of [pam.example.yaml](pam.example.yaml) outside the repository.
+**Configure the application**
 
-   ```sh
-   export PAM_CONFIG="$HOME/.config/pam/settings.yaml"
-   install -d -m 700 "$(dirname "$PAM_CONFIG")"
-   test -e "$PAM_CONFIG" || install -m 600 pam.example.yaml "$PAM_CONFIG"
-   pam init
-   ```
+| Setting | Purpose |
+| --- | --- |
+| `agents` | Named profiles, Jira account IDs, credential references, instructions and jobs |
+| `agents.*.permissions` | Explicit capabilities such as `github.publish` |
+| `models` | Provider, model ID and credential reference |
+| `agents.*.jobs.*.model` | Job override, falling back to the agent and then the global model |
+| `projects` | Jira routing, human reviewer, repository mappings and participating agents |
+| `projects.*.planner_agent` | Coordinator who assigns work and creates human review tasks |
+| `projects.*.approval_mode` | Individual task approval or approval of a coordinator's plan |
+| `projects.*.require_sprint` | Whether execution tasks must belong to an active sprint |
+| `projects.*.sprint_board_id` | Scrum board selected during connection setup |
+| `projects.*.sprint_auto_start` | Allow the coordinator to create and start a sprint when an approved plan needs one |
+| `projects.*.sprint_duration_days` | Duration of a coordinator-created sprint, default 14 days |
+| `projects.*.meeting` | Coordinator, discussion job, Jira issue, time, cadence and timezone |
+| `projects.*.escalation_hours` | Time before the coordinator escalates unresolved dependencies or blocked tasks |
+| `projects.*.share_reviews` | Whether private review content may be posted into the project's Jira audience |
+| `projects.*.wiki_pages` | Confluence page aliases within the configured space |
+| `projects.*.github_reviewer` | GitHub account assigned pull requests |
 
-   Run `pam init` once with dispatch off to create or upgrade the journal (SQLite 3.35+). Keep one persistent state directory on the controller. If it goes missing, restore it from backup. Never schedule `pam init`.
+Use the dashboard's configuration editor for complete integration settings. Validate changes before saving. The state directory stays fixed through dashboard edits so configuration changes cannot silently abandon the journal. Relocating an installation requires moving its data together.
 
-   When you open a new terminal, activate `.venv` and set `PAM_CONFIG` again.
+**Work through the coordinator**
 
-### Use
+In plan mode, discuss requirements with the configured coordinator. An addressed comment such as `Coordinator, plan Add a searchable project directory` in its discussion issue requests a planning Epic. Review the coordinator's proposed scope and approve its displayed `PAM PLAN` command. The coordinator creates and assigns tasks with their dependencies. Tasks covered by that plan execute without further human approval. A scope change or `PAM STOP` revokes that authorization.
 
-1. Create a [Jira](https://www.atlassian.com) user for each assistant. You can add more later.
-2. Fill in the following details in `settings.yaml`.
+With sprint routing enabled, approved tasks enter the board's active sprint automatically. If none exists, `sprint_auto_start` allows the coordinator to create and start one after plan approval. Setup selects the board without starting work. Multiple active sprints require a coordination decision. Planning Epics and the discussion issue remain outside sprints. PAM does not automatically close sprints or move unfinished work between them.
 
-   * the name and Jira account ID of each assistant
-   * the prompt describing how you would like each assistant to interact and respond
-   * the model IDs under `models` and the model to use for each job
-   * your Jira Cloud ID, space key, statuses, task type ID and human reviewer’s account ID
-   * which assistants work in each space (`agents: [editor]` for Kelly alone)
+An agent with `github.publish` can create a task branch and PR and append corrections to that same PR. Agents without that permission cannot publish. PAM never updates the base branch or merges a PR. Quality reviews read the proposed branch's actual revision. Requested corrections remain within the authorized task. Repository CI supplies build and test results, which PAM reports against the exact commit. PAM does not execute repository scripts on its host.
 
-   In the example, Kelly uses `writing` for articles and `general` for market research. PAM checks the job’s model first, then the assistant’s model, then `default_model`.
+The coordinator assigns human review tasks for PRs, articles and research or growth proposals. Reviewing an idea does not automatically authorize a new project. Use the coordinator to define its scope. Normal execution leaves final review and merging to the human.
 
-3. Set your OpenAI and Jira tokens in the environment variables named by `token_env`. Kelly uses `PAM_OPENAI_KEY` and `PAM_JIRA_EDITOR`. Keep the tokens out of the file.
-4. To edit your assistants in the browser, set `PAM_ADMIN_TOKEN` to a random value of at least 32 characters. Run `pam serve` and open [PAM settings](http://127.0.0.1:8090).
+Source access uses configured repository paths and bounded file selections. No installation is tied to a particular website or a three-file template. Code proposals replace text files and can add files when `allow_new_files` is enabled; file deletion and binary asset edits are not supported. Confluence edits preserve page versions and support plain-text paragraph updates. Rich page layouts and arbitrary macro editing are outside that text-edit capability.
 
-   <img width="800" alt="Kelly’s article and market research settings" src="assets/settings.png" />
+**Connections and credentials**
 
-5. Stop the settings server with `Ctrl+C` if you started it. Run `pam check` to validate your settings and `pam doctor` to confirm each assistant can be assigned tickets in Jira. When you’re ready, set `runtime.dispatch` to `true` in your private file.
-6. Assign Kelly a `Ready` ticket labeled `pam-job-article`. Include the source text and links in the description. PAM doesn’t fetch the pages for you.
-7. Run `pam tick`. Kelly will ask for approval in a Jira comment. The reviewer copies the exact `PAM RUN …` command into a new comment. Run `pam tick` again to have Kelly post her draft. The reviewer can withdraw approval with `PAM STOP` before that second run.
+Each agent uses its own Jira identity. Jira scoped tokens require `read:jira-user`, `read:jira-work` and `write:jira-work`, with actual project permissions assigned in Jira. Coordinators that create meetings, plans or human review tasks need task creation and assignment permissions. Confluence setup uses the same identities and separate scoped tokens. It lists spaces and pages when you select that integration, then saves aliases and credential references privately.
 
-For code changes, configure the `site` repository in `settings.yaml` and assign the engineer a ticket with both `pam-job-implement` and `pam-repo-site` labels. Jira shows the alias. Use `pam show` from the Jira comment to check the files and revision locally before approving. If the revision changes or the request expires, add a new label such as `pam-attempt-2` to request fresh approval.
+For sprint management, the coordinator also needs Jira's Manage Sprints permission and token scopes `read:board-scope:jira-software`, `read:project:jira`, `read:sprint:jira-software` and `write:sprint:jira-software`. Connection setup checks readable boards and prompts for a replacement token when access is denied.
 
-Run `pam show` again to read the review or inspect the proposed changes before opening a pull request. PAM never merges changes.
+Use a repository-scoped GitHub credential with Contents and Pull requests read/write for publishing. Source and CI readers need Contents, Pull requests, Checks and Commit statuses read permissions. A personal access token acts as its owner. Set repository branch protection for the base branch and omit bypass authority from automation credentials. PAM's publisher independently refuses base-branch writes.
 
-With Airflow, schedule `pam tick` to poll Jira and run `pam maintain` daily to clean up old runs. Check disk space and stalled jobs with `pam health` or the **System** tab. If you configure a monthly OpenAI budget in PAM, both show estimated spending and the remaining balance.
+OpenAI and optional Anthropic use their APIs. Budget accounting supports priced OpenAI models. The optional `codex` provider uses an installed Codex CLI signed in with ChatGPT. On a headless host, use `codex login --device-auth`, then select `provider: codex` and omit `token_env`. Set `codex_home` only when that login uses a separate Codex account directory. PAM never falls back to an API key.
 
-[python-logo]: https://www.python.org/static/community_logos/python-logo.png
-[python-url]: https://www.python.org/
-[airflow-logo]: https://upload.wikimedia.org/wikipedia/commons/thumb/d/de/AirflowLogo.png/440px-AirflowLogo.png
-[airflow-url]: https://airflow.apache.org/
+Codex runs with a temporary workspace, restricted read permissions, shell and integrations disabled, and no inherited PAM credentials. It needs a CLI supporting strict configuration, ignored user configuration and named permission profiles. Incompatibility or exhausted subscription allowance fails the job. The CLI does not expose PAM's API output-token control: Codex responses instead have a five-minute runtime limit, a 1 MiB output limit, and the configured daily/concurrency limits. Subscription usage is not represented as API dollar spending. Do not copy ChatGPT passwords or access tokens into PAM settings.
+
+**Operation and development**
+
+One user service can run the dashboard, intake, meetings and daily maintenance. Existing Airflow installations can instead call the authenticated `/api/tick` and `/api/maintain` endpoints while PAM runs `serve`. Configure one scheduler for an installation. Keep its scheduler token distinct from the dashboard administrator token.
+
+Use `health` to inspect the journal, storage and budget. The coordinator tracks dependencies, execution failures and setup-related holds, then escalates unresolved work after `escalation_hours`. Uncertain remote writes remain recorded for reconciliation and are not blindly repeated. Missing state is an error. Run `init` only to initialize a new installation or explicitly upgrade an existing journal after backup.
+
+Install development dependencies with `python -m pip install '.[dev]'`. Run `ruff check .`, `ruff format --check .`, `python -m unittest discover -s tests` and `node --check src/pam_agent/static/app.js`. Tests exercise changing rosters and projects, approval inheritance, cancellation, model selection, PR iteration, meeting identities, credential isolation and migration rollback using synthetic data.
+
+Keep private settings, keys, state, runtime environments and deployment archives out of Git. The example configuration contains placeholders. Old Git history still contains the retired application's installation paths, personal prompts and embedded virtual environment. Removing those files from the current tree does not erase history. No history rewrite or visibility change is performed by the installer.

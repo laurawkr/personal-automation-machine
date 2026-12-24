@@ -54,7 +54,12 @@ class JiraTests(unittest.TestCase):
         def send(request):
             self.requests.append(request)
             self.assertEqual(request.url.host, "api.atlassian.com")
-            self.assertTrue(request.url.path.startswith(f"/ex/jira/{_CLOUD}/rest/api/3/"))
+            self.assertTrue(
+                any(
+                    request.url.path.startswith(f"/ex/jira/{_CLOUD}/rest/{api}/")
+                    for api in ("api/3", "agile/1.0")
+                )
+            )
             self.assertEqual(request.headers["Authorization"], "Bearer synthetic-token")
             self.assertNotIn("X-Api-Key", request.headers)
             self.assertNotIn("private", request.url.params)
@@ -170,6 +175,38 @@ class JiraTests(unittest.TestCase):
                     self.jira.comment("DEMO-1", "Review")
                 with self.assertRaises(JiraError):
                     self.jira.comments("DEMO-1")
+
+    def test_sprint_discovery_create_start_and_task_membership(self):
+        self.responses.extend(
+            [
+                {"isLast": True, "values": [{"id": 5, "name": "Project", "type": "scrum"}]},
+                {"isLast": True, "values": []},
+                httpx.Response(201, json={"id": 7, "originBoardId": 5, "state": "future"}),
+                {"id": 7, "state": "active"},
+                httpx.Response(201, json={"key": "DEMO-2"}),
+            ]
+        )
+        self.assertEqual(self.jira.scrum_boards("DEMO")[0]["id"], 5)
+        self.assertEqual(self.jira.active_sprints(5), [])
+        self.assertEqual(self.jira.create_sprint(5, "Project sprint")["id"], 7)
+        self.assertEqual(self.jira.start_sprint(7, 14)["state"], "active")
+        from datetime import datetime
+
+        payload = json.loads(self.requests[3].content)
+        self.assertEqual(
+            (
+                datetime.fromisoformat(payload["endDate"])
+                - datetime.fromisoformat(payload["startDate"])
+            ).days,
+            14,
+        )
+        self.assertEqual(self.requests[3].method, "POST")
+        self.jira.sprint_field = "customfield_10020"
+        self.jira.create_task(
+            "DEMO", "DEMO-1", "101", "Task", "Details", "test:writer", sprint_id=7
+        )
+        self.assertEqual(json.loads(self.requests[4].content)["fields"]["customfield_10020"], 7)
+        self.assertFalse(any(r.method == "DELETE" for r in self.requests))
 
     def test_invalid_routing_never_reaches_the_transport(self):
         with self.assertRaises(ValueError):

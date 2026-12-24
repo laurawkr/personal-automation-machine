@@ -93,6 +93,18 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(writes[3][1]["base"], "main")
         self.assertTrue(all(method in {"GET", "POST"} for method, _, _ in self.calls))
 
+    def test_assigns_created_pull_request_to_configured_human(self):
+        self.routes["/issues/21/assignees"] = {"assignees": [{"login": "reviewer"}]}
+        self.publisher.assign("example/project", 21, "reviewer")
+        self.assertEqual(
+            self.calls, [("POST", "/issues/21/assignees", {"assignees": ["reviewer"]})]
+        )
+        for method, route in [("PATCH", "/pulls/21/merge"), ("POST", "/issues/21/comments")]:
+            with self.assertRaises(PublicationError):
+                self.publisher._api.request(
+                    "example/project" + route, {"body": "unsupported"}, method=method
+                )
+
     def test_rejects_unsafe_or_unbounded_input_before_network(self):
         cases = [
             {"branch": "main"},
@@ -105,7 +117,7 @@ class PublisherTests(unittest.TestCase):
             {"body": TOKEN},
             {"changes": {}},
             {"changes": {"src/a": "x" * (128 * 1024 + 1)}},
-            {"changes": {f"src/f{i}": "x" for i in range(21)}},
+            {"changes": {f"src/f{i}": "x" for i in range(1001)}},
             {"changes": {f"src/f{i}": "x" * 110000 for i in range(5)}},
             {"changes": {"src/a": "a", "src/a/b": "b"}},
             {"changes": {"src/a": "a", "src/A": "b"}},
@@ -170,3 +182,65 @@ class PublisherTests(unittest.TestCase):
         with self.assertRaises(PublicationError):
             self.publish()
         self.assertEqual(len(self.calls), 2)
+
+    def test_append_to_recorded_branch_with_no_force_or_merge(self):
+        self.routes[f"/git/ref/heads/{BRANCH}"] = {
+            "ref": f"refs/heads/{BRANCH}",
+            "object": {"sha": COMMIT},
+        }
+        self.routes["/pulls/21"] = {
+            "state": "open",
+            "merged": False,
+            "base": {"ref": "main"},
+            "head": {"ref": BRANCH, "repo": {"full_name": "example/project"}},
+        }
+        self.routes[f"/git/refs/heads/{BRANCH}"] = httpx.Response(
+            200, json={"object": {"sha": HEAD}}
+        )
+        url, revision = self.publisher.update(
+            "example/project",
+            "main",
+            COMMIT,
+            BRANCH,
+            21,
+            "Apply review",
+            {"src/a.py": "pass"},
+            ("src/",),
+        )
+        self.assertEqual(revision, HEAD)
+        self.assertTrue(url.endswith("/pull/21"))
+        writes = [
+            (method, route, payload) for method, route, payload in self.calls if method != "GET"
+        ]
+        self.assertEqual([method for method, _, _ in writes], ["POST", "POST", "PATCH"])
+        self.assertEqual(writes[-1][2], {"sha": HEAD, "force": False})
+        self.assertEqual(writes[1][2]["parents"], [COMMIT])
+
+    def test_check_results_bound_to_requested_commit(self):
+        self.routes[f"/commits/{COMMIT}/check-runs"] = {
+            "total_count": 1,
+            "check_runs": [
+                {
+                    "head_sha": COMMIT,
+                    "name": "build",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "html_url": "https://github.com/example/project/actions/runs/1",
+                }
+            ],
+        }
+        self.routes[f"/commits/{COMMIT}/status"] = {"sha": COMMIT, "statuses": []}
+        for conclusion, expected in [
+            ("success", "success"),
+            ("failure", "failure"),
+            (None, "failure"),
+        ]:
+            self.routes[f"/commits/{COMMIT}/check-runs"]["check_runs"][0]["conclusion"] = conclusion
+            self.assertEqual(
+                self.publisher._api.checks("example/project", COMMIT)["state"], expected
+            )
+        self.routes[f"/commits/{COMMIT}/check-runs"]["check_runs"][0]["status"] = "in_progress"
+        self.assertEqual(self.publisher._api.checks("example/project", COMMIT)["state"], "pending")
+        self.routes[f"/commits/{COMMIT}/status"]["sha"] = HEAD
+        with self.assertRaises(PublicationError):
+            self.publisher._api.checks("example/project", COMMIT)

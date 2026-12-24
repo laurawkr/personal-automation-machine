@@ -3,10 +3,13 @@
 import fcntl
 import hashlib
 import os
+import re
 import stat
 import tempfile
 from pathlib import Path
 from typing import Annotated, Literal, Self
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
@@ -49,20 +52,26 @@ class Budget(Schema):
 
 
 class Model(Schema):
-    provider: Literal["openai", "anthropic"]
+    provider: Literal["openai", "anthropic", "codex"]
     model: Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,119}$")]
-    token_env: str = Field(pattern=r"^PAM_(OPENAI|ANTHROPIC)_[A-Z0-9_]+$")
+    token_env: str | None = Field(default=None, pattern=r"^PAM_(OPENAI|ANTHROPIC)_[A-Z0-9_]+$")
+    codex_home: str | None = Field(default=None, max_length=512)
     max_tokens: int = Field(default=2048, ge=64, le=65536)
 
     @model_validator(mode="after")
     def scoped_secret(self) -> Self:
-        if not self.token_env.startswith(f"PAM_{self.provider.upper()}_"):
+        if self.provider == "codex":
+            if self.token_env is not None:
+                raise ValueError("Codex uses its own signed-in account, without an API credential reference")
+        elif not self.token_env or not self.token_env.startswith(f"PAM_{self.provider.upper()}_"):
             raise ValueError("Credential reference has the wrong provider")
+        elif self.codex_home is not None:
+            raise ValueError("The Codex account directory applies only to Codex models")
         return self
 
 
 class Job(Schema):
-    kind: Literal["article", "research", "plan", "code", "review"]
+    kind: Literal["article", "research", "plan", "code", "review", "docs"]
     instructions: Prompt
     model: Alias | None = None
     enabled: bool = True
@@ -77,15 +86,20 @@ class Agent(Schema):
     model: Alias | None = None
     daily_limit: int = Field(default=10, ge=1, le=200)
     jobs: dict[Alias, Job] = Field(min_length=1, max_length=32)
+    permissions: list[Literal["github.publish"]] = Field(default_factory=list)
+    confluence_token_env: str | None = Field(default=None, pattern=r"^PAM_CONFLUENCE_[A-Z0-9_]+$")
 
 
 class Repository(Schema):
     slug: str
     base: str
-    paths: list[str] = Field(min_length=1, max_length=32)
-    files: list[str] = Field(min_length=1, max_length=10)
+    paths: list[str] = Field(min_length=1, max_length=128)
+    files: list[str] = Field(default_factory=list, max_length=1000)
+    max_files: int = Field(default=1000, ge=1, le=1000)
+    max_source_bytes: int = Field(default=1048576, ge=1024, le=16 * 1048576)
     token_env: str = Field(pattern=r"^PAM_GITHUB_READ_[A-Z0-9_]+$")
     publisher_env: str = Field(pattern=r"^PAM_GITHUB_WRITE_[A-Z0-9_]+$")
+    allow_new_files: bool = False
 
     @model_validator(mode="after")
     def scope(self) -> Self:
@@ -97,16 +111,78 @@ class Repository(Schema):
         return self
 
 
+class Meeting(Schema):
+    agent: Alias
+    job: Alias = "briefing"
+    issue: str = Field(default="AUTO", pattern=r"^(AUTO|[A-Z][A-Z0-9_]*-[1-9][0-9]*)$")
+    title: Name = "Project review"
+    schedule: str = "daily 21:00"
+    timezone: str = "UTC"
+    replies: bool = True
+    reply_hours: int = Field(default=3, ge=1, le=24)
+    repositories: list[Alias] = Field(default_factory=list)
+    token_env: str | None = Field(default=None, pattern=r"^PAM_[A-Z0-9_]+$")
+
+    @model_validator(mode="after")
+    def calendar(self) -> Self:
+        if self.schedule != "off" and not re.fullmatch(
+            r"(daily|weekdays|monday|tuesday|wednesday|thursday|friday|saturday|sunday|monthly) "
+            r"([01][0-9]|2[0-3]):[0-5][0-9]", self.schedule
+        ):
+            raise ValueError("Use a cadence and HH:MM, or off")
+        try:
+            ZoneInfo(self.timezone)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise ValueError("Unknown meeting timezone") from None
+        return self
+
+
 class Project(Schema):
     name: Name
     cloud_id: str = Field(pattern=r"^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$")
     space: str = Field(pattern=r"^[A-Z][A-Z0-9_]{0,63}$")
     reviewer_id: Identity
+    github_reviewer: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}$")
     agents: list[Alias] = Field(min_length=1, max_length=25)
     status: Name = Field(pattern=r"^[\w .,:&'()/+-]+$")
     done_status: Name = "Done"
     task_type_id: str = Field(pattern=r"^[0-9]{1,16}$")
     repositories: dict[Alias, Repository] = Field(default_factory=dict, max_length=25)
+    site_url: str | None = None
+    opt_in_label: str = Field(default="", max_length=100, pattern=r"^[A-Za-z0-9_-]*$")
+    require_sprint: bool = False
+    sprint_field: str | None = Field(default=None, pattern=r"^customfield_[0-9]{1,16}$")
+    sprint_board_id: int | None = Field(default=None, gt=0)
+    sprint_duration_days: int = Field(default=14, ge=1, le=90)
+    sprint_auto_start: bool = False
+    approval_mode: Literal["task", "plan"] = "task"
+    share_reviews: bool = False
+    planner_agent: Alias | None = None
+    blocked_status: Name = "Blocked"
+    escalation_hours: int = Field(default=24, ge=1, le=720)
+    meeting: Meeting | None = None
+    wiki_space_id: str | None = Field(default=None, pattern=r"^[1-9][0-9]{0,18}$")
+    wiki_pages: dict[Alias, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def integrations(self) -> Self:
+        if self.site_url:
+            site = urlsplit(self.site_url)
+            if (site.scheme != "https" or not site.hostname or site.username or site.password
+                    or site.path not in ("", "/") or site.query or site.fragment):
+                raise ValueError("Use an HTTPS site origin without credentials or a path")
+        if bool(self.wiki_pages) != bool(self.wiki_space_id):
+            raise ValueError("Confluence pages require their space ID")
+        if (any(not re.fullmatch(r"[1-9][0-9]{0,18}", page) for page in self.wiki_pages.values())
+                or len(set(self.wiki_pages.values())) != len(self.wiki_pages)):
+            raise ValueError("Use unique numeric Confluence page IDs")
+        if self.require_sprint and not self.sprint_field:
+            raise ValueError("Sprint routing requires a sprint field")
+        if self.sprint_auto_start and not self.require_sprint:
+            raise ValueError("Automatic sprint starts require sprint routing")
+        if self.meeting and self.meeting.issue != "AUTO" and not self.meeting.issue.startswith(self.space + "-"):
+            raise ValueError("The meeting must belong to its project")
+        return self
 
 
 class Runtime(Schema):
@@ -116,6 +192,8 @@ class Runtime(Schema):
     min_free_mb: int = Field(default=512, ge=128, le=10_000_000)
     max_concurrent: int = Field(default=1, ge=1, le=8)
     max_items: int = Field(default=5, ge=1, le=20)
+    retry_limit: int = Field(default=2, ge=0, le=2)
+    retry_backoff_seconds: int = Field(default=300, ge=30, le=86400)
 
 
 class Config(Schema):
@@ -134,10 +212,10 @@ class Config(Schema):
     @model_validator(mode="after")
     def links(self) -> Self:
         if self.budget and any(
-            model.provider != "openai" or model.model not in self.budget.rates
+            model.provider != "codex" and (model.provider != "openai" or model.model not in self.budget.rates)
             for model in self.models.values()
         ):
-            raise ValueError("Budgeting requires an OpenAI rate for every configured model")
+            raise ValueError("Budgeting requires an OpenAI rate for every configured API model")
         refs = {self.default_model}
         accounts = set()
         tokens = set()
@@ -162,6 +240,16 @@ class Config(Schema):
                 raise ValueError("An agent cannot be the reviewer")
             if len(set(p.agents)) != len(p.agents) or set(p.agents) - self.agents.keys():
                 raise ValueError("Invalid project roster")
+            if p.planner_agent is not None and p.planner_agent not in p.agents:
+                raise ValueError("The coordinator must belong to its project")
+            if p.meeting:
+                if p.meeting.agent not in p.agents:
+                    raise ValueError("The meeting agent must belong to its project")
+                if set(p.meeting.repositories) - p.repositories.keys():
+                    raise ValueError("Unknown repository in the meeting feed")
+                meeting_agent = self.agents[p.meeting.agent]
+                if p.meeting.job not in meeting_agent.jobs:
+                    raise ValueError("The meeting job must exist on its agent")
             if (p.cloud_id, p.space) in spaces:
                 raise ValueError("Duplicate project routing")
             spaces.add((p.cloud_id, p.space))
@@ -183,21 +271,6 @@ class UniqueLoader(yaml.SafeLoader):
 
 class Conflict(RuntimeError):
     pass
-
-
-def protected(config: Config) -> dict:
-    """Fields that cannot be changed by dashboard clients."""
-    data = config.model_dump()
-    for key in ("min_free_mb", "max_concurrent", "retention_days"):
-        del data["runtime"][key]
-    for model in data["models"].values():
-        del model["model"]
-    for agent in data["agents"].values():
-        del agent["name"]
-        for item in [agent, *agent["jobs"].values()]:
-            for key in ("enabled", "model", "instructions"):
-                del item[key]
-    return data
 
 
 class Settings:
@@ -234,8 +307,8 @@ class Settings:
             current, actual = self.read()
             if actual != revision:
                 raise Conflict("Reload settings before saving")
-            if protected(candidate) != protected(current):
-                raise ValueError("The requested changes require a local configuration edit")
+            if candidate.runtime.state_dir != current.runtime.state_dir:
+                raise ValueError("Move the journal through an explicit migration before changing its directory")
             raw = yaml.safe_dump(candidate.model_dump(), sort_keys=False, allow_unicode=True).encode()
             if len(raw) > MAX_CONFIG:
                 raise ValueError("Configuration is too large")

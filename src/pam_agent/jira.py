@@ -4,6 +4,7 @@ import json
 import re
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -31,6 +32,9 @@ class Issue:
     labels: tuple[str, ...] = ()
     parent: str | None = None
     issue_type: str = ""
+    sprint_id: int | None = None
+    outside_sprint: bool = False
+    hierarchy_level: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,7 +113,43 @@ def _comment(data: dict) -> Comment:
     )
 
 
-def _issue(data: dict) -> Issue:
+def sprint_id(value: Any) -> int | None:
+    # A carried issue can retain several closed sprints. Jira tracks one current or future sprint.
+    if not isinstance(value, list):
+        return None
+    current = []
+    for row in value:
+        if not isinstance(row, dict) or not isinstance(row.get("state"), str):
+            return None
+        state = row["state"].lower()
+        if state not in {"closed", "active", "future"}:
+            return None
+        if state != "closed":
+            current.append(row)
+    if len(current) != 1 or current[0]["state"].lower() != "active":
+        return None
+    selected = current[0].get("id")
+    return selected if type(selected) is int and selected > 0 else None
+
+
+def _outside_sprint(fields: dict, field: str | None) -> bool:
+    """A missing or unreadable field cannot establish the absence of sprint membership."""
+    if not field or field not in fields:
+        return False
+    entries = fields[field]
+    if entries is None:
+        return True
+    return isinstance(entries, list) and all(
+        isinstance(item, dict)
+        and type(item.get("id")) is int
+        and item["id"] > 0
+        and isinstance(item.get("state"), str)
+        and item["state"].casefold() == "closed"
+        for item in entries
+    )
+
+
+def _issue(data: dict, field: str | None = None) -> Issue:
     try:
         fields = data["fields"]
         return Issue(
@@ -121,16 +161,32 @@ def _issue(data: dict) -> Issue:
             tuple(fields.get("labels", [])),
             (fields.get("parent") or {}).get("key"),
             fields["issuetype"]["name"],
+            sprint_id(fields.get(field)) if field else None,
+            _outside_sprint(fields, field),
+            fields["issuetype"].get("hierarchyLevel"),
         )
     except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
         raise JiraError("Invalid Jira issue") from None
 
 
 class JiraClient:
-    def __init__(self, http: httpx.Client, cloud_id: str, token: str, account_id: str):
+    def __init__(
+        self,
+        http: httpx.Client,
+        cloud_id: str,
+        token: str,
+        account_id: str,
+        *,
+        sprint_field: str | None = None,
+    ):
         _validate(cloud_id, r"(?i)[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", "cloud ID")
         _validate(token, r"[!-~]+", "service token")
         self.account_id = _validate(account_id, _ACCOUNT, "account ID")
+        self.sprint_field = (
+            _validate(sprint_field, r"customfield_[0-9]{1,16}", "Sprint field")
+            if sprint_field is not None
+            else None
+        )
         self._http = http
         self._base = f"https://api.atlassian.com/ex/jira/{cloud_id}/rest/api/3/"
         self._headers = {
@@ -139,12 +195,15 @@ class JiraClient:
             "Accept-Encoding": "identity",
         }
 
-    def _request(self, method: str, path: str, expected: int = 200, **kwargs: Any) -> Any:
+    def _request(
+        self, method: str, path: str, expected: int = 200, *, agile: bool = False, **kwargs: Any
+    ) -> Any:
         # A timeout on a write has an unknown outcome. The caller must reconcile it.
         try:
             request = httpx.Request(
                 method,
-                self._base + path,
+                (self._base.replace("/rest/api/3/", "/rest/agile/1.0/") if agile else self._base)
+                + path,
                 headers=self._headers,
                 extensions={"timeout": httpx.Timeout(15).as_dict()},
                 **kwargs,
@@ -164,7 +223,7 @@ class JiraClient:
                     if len(data) > _MAX_BYTES:
                         raise JiraError("Jira response exceeded the size limit")
                 result = json.loads(data)
-                if path == "user/assignable/search":
+                if path in ("user/assignable/search", "field"):
                     if not isinstance(result, list) or not all(isinstance(u, dict) for u in result):
                         raise JiraError("Expected a list of assignable Jira users")
                 elif not isinstance(result, dict):
@@ -172,6 +231,111 @@ class JiraClient:
                 return result
         except (httpx.HTTPError, ValueError, RecursionError):
             raise JiraError(f"Jira {method} failed or returned invalid JSON") from None
+
+    def find_sprint_field(self) -> str:
+        rows = self._request("GET", "field")
+        keys = [
+            r.get("id")
+            for r in rows
+            if isinstance(r.get("schema"), dict)
+            and r["schema"].get("custom") == "com.pyxis.greenhopper.jira:gh-sprint"
+        ]
+        if len(keys) != 1:
+            raise JiraError(
+                "No unique Jira Software Sprint field visible. Enable sprints and check access."
+            )
+        return _validate(keys[0], r"customfield_[0-9]{1,16}", "Sprint field")
+
+    def scrum_boards(self, project: str) -> list[dict]:
+        project = _validate(project, _PROJECT, "project key")
+        result = []
+        for _ in range(_MAX_PAGES):
+            data = self._request(
+                "GET",
+                "board",
+                agile=True,
+                params={
+                    "projectKeyOrId": project,
+                    "type": "scrum",
+                    "maxResults": _PAGE_SIZE,
+                    "startAt": len(result),
+                },
+            )
+            rows = data.get("values")
+            if (
+                not isinstance(rows, list)
+                or len(rows) > _PAGE_SIZE
+                or any(type(row.get("id")) is not int or row["id"] <= 0 for row in rows)
+            ):
+                raise JiraError("Invalid Scrum board response")
+            result.extend(rows)
+            if data.get("isLast") is True:
+                return result
+            if not rows:
+                break
+        raise JiraError("Incomplete Scrum board discovery")
+
+    def active_sprints(self, board: int) -> list[dict]:
+        if type(board) is not int or board <= 0:
+            raise ValueError("Invalid Scrum board")
+        data = self._request(
+            "GET",
+            f"board/{board}/sprint",
+            agile=True,
+            params={"state": "active", "maxResults": _PAGE_SIZE},
+        )
+        rows = data.get("values")
+        if (
+            data.get("isLast") is not True
+            or not isinstance(rows, list)
+            or any(
+                type(row.get("id")) is not int or row["id"] <= 0 or row.get("state") != "active"
+                for row in rows
+            )
+        ):
+            raise JiraError("Cannot verify active sprints")
+        return rows
+
+    def sprint(self, sprint: int) -> dict:
+        if type(sprint) is not int or sprint <= 0:
+            raise ValueError("Invalid sprint")
+        data = self._request("GET", f"sprint/{sprint}", agile=True)
+        if data.get("id") != sprint or data.get("state") not in {"future", "active", "closed"}:
+            raise JiraError("Invalid sprint response")
+        return data
+
+    def create_sprint(self, board: int, name: str) -> dict:
+        if type(board) is not int or board <= 0 or not 1 <= len(name) <= 200:
+            raise ValueError("Invalid sprint details")
+        data = self._request(
+            "POST", "sprint", 201, agile=True, json={"name": name, "originBoardId": board}
+        )
+        if (
+            type(data.get("id")) is not int
+            or data["id"] <= 0
+            or data.get("originBoardId") != board
+            or data.get("state") != "future"
+        ):
+            raise JiraError("Sprint creation was not confirmed")
+        return data
+
+    def start_sprint(self, sprint: int, days: int) -> dict:
+        if type(sprint) is not int or sprint <= 0 or type(days) is not int or not 1 <= days <= 90:
+            raise ValueError("Invalid sprint duration")
+        start = datetime.now(UTC)
+        data = self._request(
+            "POST",
+            f"sprint/{sprint}",
+            agile=True,
+            json={
+                "state": "active",
+                "startDate": start.isoformat(),
+                "endDate": (start + timedelta(days=days)).isoformat(),
+            },
+        )
+        if data.get("id") != sprint or data.get("state") != "active":
+            raise JiraError("Sprint start was not confirmed")
+        return data
 
     def verify_identity(self) -> None:
         user = self._request("GET", "myself")
@@ -200,7 +364,7 @@ class JiraClient:
         query = {
             "jql": f'project = "{project}" AND assignee = currentUser() '
             f'AND status = "{status}" ORDER BY created ASC, key ASC',
-            "fields": _FIELDS,
+            "fields": _FIELDS + ([self.sprint_field] if self.sprint_field else []),
             "maxResults": min(limit, _PAGE_SIZE),
         }
         results: dict[str, Issue] = {}
@@ -210,7 +374,7 @@ class JiraClient:
             if not isinstance(rows, list) or len(rows) > _PAGE_SIZE:
                 raise JiraError("Invalid Jira search results")
             for row in rows:
-                issue = _issue(row)
+                issue = _issue(row, self.sprint_field)
                 if not issue.key.startswith(project + "-"):
                     raise JiraError("Jira search returned an issue from another project")
                 if issue.assignee == self.account_id and issue.status == status:
@@ -222,9 +386,32 @@ class JiraClient:
             query["nextPageToken"] = page["nextPageToken"]
         return list(results.values())
 
+    def dependency_status(self, key: str) -> str:
+        """Prerequisites may be ordinary project work. Read just their status."""
+        data = self._request("GET", _issue_path(key), params={"fields": "status"})
+        status = data.get("fields", {}).get("status", {}).get("name")
+        if data.get("key") != key or not isinstance(status, str) or not status:
+            raise JiraError("Invalid dependency status")
+        return status
+
     def issue(self, key: str) -> Issue:
-        data = self._request("GET", _issue_path(key), params={"fields": ",".join(_FIELDS)})
-        issue = _issue(data)
+        names = _FIELDS + ([self.sprint_field] if self.sprint_field else [])
+        data = self._request("GET", _issue_path(key), params={"fields": ",".join(names)})
+        if self.sprint_field:
+            raw = data.get("fields", {}).get(self.sprint_field)
+            if isinstance(raw, list) and any(isinstance(r, str) for r in raw):
+                versions = self._request(
+                    "GET",
+                    _issue_path(key),
+                    params={"fields": self.sprint_field, "expand": "versionedRepresentations"},
+                )
+                if versions.get("key") != key:
+                    raise JiraError("Wrong issue returned for sprint verification.")
+                structured = versions.get("versionedRepresentations", {}).get(self.sprint_field, {})
+                if not isinstance(structured, dict) or not isinstance(structured.get("2"), list):
+                    raise JiraError("Cannot verify legacy Sprint data.")
+                data["fields"][self.sprint_field] = structured["2"]
+        issue = _issue(data, self.sprint_field)
         if issue.key != key:
             raise JiraError("Jira issue moved or changed its key")
         return issue
@@ -286,28 +473,35 @@ class JiraClient:
     def create_task(
         self,
         project: str,
-        parent: str,
+        parent: str | None,
         issue_type_id: str,
         summary: str,
         description: str,
         account_id: str,
         *,
         labels: tuple[str, ...] = (),
+        sprint_id: int | None = None,
     ) -> str:
         _validate(project, _PROJECT, "project key")
-        _validate(parent, _KEY, "parent key")
-        if not parent.startswith(project + "-"):
-            raise ValueError("Jira parent belongs to another project")
+        if parent:
+            _validate(parent, _KEY, "parent key")
+            if not parent.startswith(project + "-"):
+                raise ValueError("Jira parent belongs to another project")
         fields = {
             "project": {"key": project},
-            "parent": {"key": parent},
             "issuetype": {"id": _validate(issue_type_id, r"[1-9][0-9]*", "issue type ID")},
             "summary": _validate(summary.strip(), r"[^\r\n]{1,255}", "summary"),
             "description": _document(description),
             "assignee": {"accountId": _validate(account_id, _ACCOUNT, "account ID")},
         }
+        if parent:
+            fields["parent"] = {"key": parent}
         if labels:
             fields["labels"] = [_validate(x, r"[a-zA-Z0-9_-]{1,120}", "label") for x in labels]
+        if sprint_id is not None:
+            if type(sprint_id) is not int or sprint_id <= 0 or not self.sprint_field:
+                raise ValueError("A valid Sprint field and ID are required")
+            fields[self.sprint_field] = sprint_id
         data = self._request("POST", "issue", 201, json={"fields": fields})
         key = data.get("key")
         if (

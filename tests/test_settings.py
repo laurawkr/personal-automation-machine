@@ -1,3 +1,4 @@
+import copy
 import os
 import secrets
 import stat
@@ -97,10 +98,10 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(maintenance.status_code, 200)
         self.assertNotIn("budget", maintenance.json())
 
-    async def test_invalid_or_privileged_edits_leave_configuration_unchanged(self):
+    async def test_invalid_edits_and_journal_relocation_leave_configuration_unchanged(self):
         draft = (await self.client.get("/api/config", headers=self.admin)).json()
         runtime = draft["config"]["runtime"]
-        for key, value, status in (("retention_days", 0, 422), ("dispatch", True, 400)):
+        for key, value, status in (("retention_days", 0, 422), ("state_dir", "fresh-state", 400)):
             with self.subTest(field=key), patch.dict(runtime, {key: value}):
                 result = await self.client.post("/api/config", headers=self.admin, json=draft)
                 self.assertEqual(result.status_code, status)
@@ -122,3 +123,107 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
                     )
                 finally:
                     path.chmod(previous)
+
+    async def test_admin_can_manage_agents_jobs_projects_and_permissions(self):
+        draft = (await self.client.get("/api/config", headers=self.admin)).json()
+        config = draft["config"]
+        agent = copy.deepcopy(config["agents"]["editor"])
+        agent.update(
+            name="Support specialist", account_id="support-user", token_env="PAM_JIRA_SUPPORT"
+        )
+        agent["permissions"] = ["github.publish"]
+        agent["jobs"]["analysis"] = {
+            "kind": "research",
+            "instructions": "Analyze supplied evidence",
+            "model": "writing",
+        }
+        config["agents"]["support"] = agent
+        project = copy.deepcopy(next(iter(config["projects"].values())))
+        project.update(
+            name="Another project", space="HELP", agents=["support"], planner_agent="support"
+        )
+        project["meeting"] = {
+            "agent": "support",
+            "job": "analysis",
+            "title": "Support review",
+            "schedule": "friday 10:30",
+            "timezone": "Europe/London",
+        }
+        config["projects"]["help"] = project
+        config["runtime"]["dispatch"] = True
+        for headers in ({}, self.scheduler):
+            result = await self.client.post("/api/config", headers=headers, json=draft)
+            self.assertEqual(result.status_code, 401)
+        result = await self.client.post("/api/config", headers=self.admin, json=draft)
+        self.assertEqual(result.status_code, 200, result.text)
+        loaded, _ = self.settings.read()
+        self.assertEqual(loaded.resolve("support", "analysis"), "writing")
+        self.assertEqual(loaded.projects["help"].agents, ["support"])
+        self.assertEqual(loaded.agents["support"].permissions, ["github.publish"])
+        self.assertTrue(loaded.runtime.dispatch)
+        self.assertEqual(loaded.projects["help"].meeting.timezone, "Europe/London")
+        # Deleting an agent and its project is an ordinary authenticated config edit.
+        draft = result.json()
+        del draft["config"]["agents"]["support"]
+        del draft["config"]["projects"]["help"]
+        result = await self.client.post("/api/config", headers=self.admin, json=draft)
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertNotIn("support", self.settings.read()[0].agents)
+
+    async def test_invalid_relationships_and_secret_values_are_rejected(self):
+        baseline = (await self.client.get("/api/config", headers=self.admin)).json()
+        before = self.path.read_bytes()
+        for field, value in (
+            ("agents", ["missing"]),
+            ("planner_agent", "missing"),
+            ("meeting", {"agent": "editor", "job": "missing"}),
+            ("site_url", "https://user:password@example.com"),
+            ("wiki_space_id", "123"),
+        ):
+            draft = copy.deepcopy(baseline)
+            next(iter(draft["config"]["projects"].values()))[field] = value
+            with self.subTest(field=field):
+                result = await self.client.post("/api/config", headers=self.admin, json=draft)
+                self.assertEqual(result.status_code, 422, result.text)
+                self.assertEqual(self.path.read_bytes(), before)
+        draft = copy.deepcopy(baseline)
+        draft["config"]["agents"]["editor"]["token_env"] = "secret-value-instead-of-reference"
+        result = await self.client.post("/api/config", headers=self.admin, json=draft)
+        self.assertEqual(result.status_code, 422)
+        self.assertNotIn("secret-value-instead-of-reference", result.text)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    async def test_meeting_identity_and_schedule_are_configurable(self):
+        draft = (await self.client.get("/api/config", headers=self.admin)).json()
+        project = next(iter(draft["config"]["projects"].values()))
+        project["meeting"] = {
+            "agent": "editor",
+            "job": "market-research",
+            "schedule": "tuesday 08:15",
+        }
+        draft["config"]["agents"]["editor"]["name"] = "Morgan"
+        result = await self.client.post("/api/config", headers=self.admin, json=draft)
+        self.assertEqual(result.status_code, 200, result.text)
+        config, _ = self.settings.read()
+        self.assertEqual(config.agents["editor"].name, "Morgan")
+        meeting = next(iter(config.projects.values())).meeting
+        self.assertEqual(meeting.agent, "editor")
+        self.assertEqual(meeting.schedule, "tuesday 08:15")
+
+    async def test_subscription_model_needs_no_api_secret_or_rate(self):
+        draft = (await self.client.get("/api/config", headers=self.admin)).json()
+        draft["config"]["models"]["subscription"] = {
+            "provider": "codex",
+            "model": "account-model",
+            "codex_home": "~/.codex",
+        }
+        draft["config"]["agents"]["editor"]["jobs"]["article"]["model"] = "subscription"
+        result = await self.client.post("/api/config", headers=self.admin, json=draft)
+        self.assertEqual(result.status_code, 200, result.text)
+        config, _ = self.settings.read()
+        self.assertIsNone(config.models["subscription"].token_env)
+        self.assertEqual(config.resolve("editor", "article"), "subscription")
+        draft = result.json()
+        draft["config"]["models"]["subscription"]["token_env"] = "PAM_OPENAI_KEY"
+        result = await self.client.post("/api/config", headers=self.admin, json=draft)
+        self.assertEqual(result.status_code, 422)

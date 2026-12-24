@@ -1,7 +1,14 @@
 """Single-turn, text-only model requests. The caller owns the HTTP client."""
 
 import json
+import os
+import shutil
+import signal
+import stat
+import subprocess
+import tempfile
 from collections.abc import Callable
+from pathlib import Path
 
 import httpx
 
@@ -116,6 +123,107 @@ def _anthropic_text(result: dict) -> str:
     return "".join(parts)
 
 
+def _codex(model: str, instructions: str, content: str, home: str | None) -> str:
+    executable = shutil.which("codex")
+    if not executable:
+        raise ModelError(
+            "Install Codex CLI and sign in with ChatGPT before selecting the codex provider"
+        )
+    _validate_prompt(model, "_", instructions, content)
+    # No model/API/GitHub/Jira keys or shell startup variables enter the child process.
+    environment = {key: os.environ[key] for key in ("PATH", "HOME", "LANG") if key in os.environ}
+    if home:
+        environment["CODEX_HOME"] = str(Path(home).expanduser().resolve())
+    with tempfile.TemporaryDirectory(prefix="pam-codex-") as folder:
+        output = Path(folder) / "answer.txt"
+        command = [
+            executable,
+            "--no-daemon",
+            "exec",
+            "--strict-config",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--color",
+            "never",
+            "-C",
+            folder,
+            "-m",
+            model,
+            "-o",
+            str(output),
+            "-c",
+            'forced_login_method="chatgpt"',
+            "-c",
+            'approval_policy="never"',
+            "-c",
+            'default_permissions="pam"',
+            "-c",
+            'permissions.pam.filesystem={":minimal"="read",":workspace_roots"="read"}',
+            "-c",
+            "permissions.pam.network.enabled=false",
+            "-c",
+            'web_search="disabled"',
+            "-c",
+            'history.persistence="none"',
+        ]
+        for feature in (
+            "shell_tool",
+            "view_image",
+            "apps",
+            "plugins",
+            "remote_plugin",
+            "browser_use",
+            "computer_use",
+            "multi_agent",
+            "multi_agent_v2",
+        ):
+            command += ["--disable", feature]
+        command.append("-")
+        prompt = (
+            instructions
+            + "\n\nRespond using only the supplied material. Return the requested output directly.\n\n"
+            + content
+        )
+        process = None
+        try:
+            process = subprocess.Popen(
+                command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                cwd=folder,
+                env=environment,
+                start_new_session=True,
+            )
+            process.communicate(prompt, timeout=300)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+            raise ModelError(
+                "Codex exceeded the five minute limit; no API fallback was used"
+            ) from None
+        except OSError:
+            raise ModelError("Could not run Codex CLI") from None
+        if process.returncode:
+            raise ModelError(
+                "Codex failed. Check CLI compatibility, ChatGPT sign-in and subscription allowance. No API fallback was used"
+            )
+        try:
+            info = output.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_BYTES:
+                raise ModelError("Invalid Codex output file")
+            text = output.read_text().strip()
+        except (OSError, UnicodeError):
+            raise ModelError("Codex did not produce a valid response") from None
+        if not text or "\x00" in text or "\x1b" in text:
+            raise ModelError("Empty or invalid Codex response")
+        return text
+
+
 def generate(
     http: httpx.Client,
     *,
@@ -126,10 +234,15 @@ def generate(
     instructions: str,
     content: str,
     on_usage: Callable[[int, int], None] | None = None,
+    codex_home: str | None = None,
 ) -> str:
-    _validate_prompt(model, token, instructions, content)
     if type(max_tokens) is not int or not 1 <= max_tokens <= 65536:
         raise ModelError("Invalid output token limit")
+    if provider == "codex":
+        if token or on_usage is not None:
+            raise ModelError("Codex uses ChatGPT sign-in without API credentials or API metering")
+        return _codex(model, instructions, content, codex_home)
+    _validate_prompt(model, token, instructions, content)
     if on_usage is not None and provider != "openai":
         raise ModelError("Usage metering requires OpenAI")
 
